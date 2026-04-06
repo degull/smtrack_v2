@@ -1,19 +1,35 @@
 # models/patch_embed.py
+from __future__ import annotations
 import sys
 import os
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
-import math
+
+
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 
+def build_norm_layer(norm_name: str, dim: int) -> nn.Module:
+    """
+    Build normalization layer by name.
+    """
+    norm_name = norm_name.lower()
+
+    if norm_name == "layernorm":
+        return nn.LayerNorm(dim)
+    elif norm_name == "identity" or norm_name == "none":
+        return nn.Identity()
+    else:
+        raise ValueError(f"Unsupported norm layer: {norm_name}")
+
+
 class PatchEmbed(nn.Module):
     """
-    2D Image to Patch Embedding
+    2D Image -> Patch Tokens
 
     Input:
         x: [B, C, H, W]
@@ -21,6 +37,11 @@ class PatchEmbed(nn.Module):
     Output:
         tokens: [B, N, embed_dim]
         grid_size: (Hp, Wp)
+
+    Example:
+        H = W = 128, patch_size = 16
+        -> Hp = Wp = 8
+        -> N = 64
     """
 
     def __init__(
@@ -29,10 +50,16 @@ class PatchEmbed(nn.Module):
         patch_size: int = 16,
         in_chans: int = 3,
         embed_dim: int = 256,
-        norm_layer: Optional[nn.Module] = nn.LayerNorm,
+        norm_layer: str = "layernorm",
         flatten: bool = True,
+        bias: bool = True,
     ) -> None:
         super().__init__()
+
+        if img_size % patch_size != 0:
+            raise ValueError(
+                f"img_size ({img_size}) must be divisible by patch_size ({patch_size})"
+            )
 
         self.img_size = img_size
         self.patch_size = patch_size
@@ -49,10 +76,10 @@ class PatchEmbed(nn.Module):
             kernel_size=patch_size,
             stride=patch_size,
             padding=0,
-            bias=True,
+            bias=bias,
         )
 
-        self.norm = norm_layer(embed_dim) if norm_layer is not None else nn.Identity()
+        self.norm = build_norm_layer(norm_layer, embed_dim)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
         """
@@ -64,8 +91,13 @@ class PatchEmbed(nn.Module):
                     [B, C, Hp, Wp] if flatten=False
             grid_size: (Hp, Wp)
         """
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"Input must be torch.Tensor, got {type(x)}")
+
         if x.dim() != 4:
-            raise ValueError(f"PatchEmbed expects 4D input [B, C, H, W], got shape {x.shape}")
+            raise ValueError(
+                f"PatchEmbed expects 4D input [B, C, H, W], got shape {list(x.shape)}"
+            )
 
         B, C, H, W = x.shape
 
@@ -76,7 +108,7 @@ class PatchEmbed(nn.Module):
 
         if H % self.patch_size != 0 or W % self.patch_size != 0:
             raise ValueError(
-                f"Input size ({H}, {W}) must be divisible by patch_size={self.patch_size}"
+                f"Input spatial size ({H}, {W}) must be divisible by patch_size={self.patch_size}"
             )
 
         x = self.proj(x)  # [B, embed_dim, Hp, Wp]
@@ -86,35 +118,42 @@ class PatchEmbed(nn.Module):
             x = x.flatten(2).transpose(1, 2)  # [B, N, C]
             x = self.norm(x)
         else:
-            # optional path: normalize channel-last then restore
-            x = x.permute(0, 2, 3, 1)         # [B, Hp, Wp, C]
+            x = x.permute(0, 2, 3, 1)  # [B, Hp, Wp, C]
             x = self.norm(x)
-            x = x.permute(0, 3, 1, 2)         # [B, C, Hp, Wp]
+            x = x.permute(0, 3, 1, 2)  # [B, C, Hp, Wp]
 
         return x, (Hp, Wp)
 
     def extra_repr(self) -> str:
         return (
-            f"img_size={self.img_size}, patch_size={self.patch_size}, "
-            f"in_chans={self.in_chans}, embed_dim={self.embed_dim}, "
+            f"img_size={self.img_size}, "
+            f"patch_size={self.patch_size}, "
+            f"in_chans={self.in_chans}, "
+            f"embed_dim={self.embed_dim}, "
             f"num_patches={self.num_patches}"
         )
 
 
 class DualPatchEmbed(nn.Module):
     """
-    Separate patch embedding for template and search images.
+    Patch embedding for both template and search images.
 
     Template input:
         z: [B, C, Ht, Wt]
+
     Search input:
         x: [B, C, Hs, Ws]
 
     Output:
-        z_tokens: [B, Nz, C]
-        x_tokens: [B, Nx, C]
-        z_grid: (Hzp, Wzp)
-        x_grid: (Hxp, Wxp)
+        z_tokens: [B, Nt, C]
+        x_tokens: [B, Ns, C]
+        z_grid: (Htp, Wtp)
+        x_grid: (Hsp, Wsp)
+
+    Notes:
+        - By default, template/search share the same projection weights.
+        - This is usually preferred in tracking because both branches should lie
+          in the same token embedding space.
     """
 
     def __init__(
@@ -124,9 +163,10 @@ class DualPatchEmbed(nn.Module):
         patch_size: int = 16,
         in_chans: int = 3,
         embed_dim: int = 256,
-        norm_layer: Optional[nn.Module] = nn.LayerNorm,
+        norm_layer: str = "layernorm",
         flatten: bool = True,
         share_proj: bool = True,
+        bias: bool = True,
     ) -> None:
         super().__init__()
 
@@ -145,6 +185,7 @@ class DualPatchEmbed(nn.Module):
             embed_dim=embed_dim,
             norm_layer=norm_layer,
             flatten=flatten,
+            bias=bias,
         )
 
         if share_proj:
@@ -157,7 +198,24 @@ class DualPatchEmbed(nn.Module):
                 embed_dim=embed_dim,
                 norm_layer=norm_layer,
                 flatten=flatten,
+                bias=bias,
             )
+
+        self.template_grid_size = (
+            template_size // patch_size,
+            template_size // patch_size,
+        )
+        self.search_grid_size = (
+            search_size // patch_size,
+            search_size // patch_size,
+        )
+
+        self.num_template_patches = (
+            self.template_grid_size[0] * self.template_grid_size[1]
+        )
+        self.num_search_patches = (
+            self.search_grid_size[0] * self.search_grid_size[1]
+        )
 
     def forward(
         self,
@@ -180,22 +238,32 @@ class DualPatchEmbed(nn.Module):
 
         return template_tokens, search_tokens, template_grid, search_grid
 
+    def extra_repr(self) -> str:
+        return (
+            f"template_size={self.template_size}, "
+            f"search_size={self.search_size}, "
+            f"patch_size={self.patch_size}, "
+            f"embed_dim={self.embed_dim}, "
+            f"share_proj={self.share_proj}, "
+            f"num_template_patches={self.num_template_patches}, "
+            f"num_search_patches={self.num_search_patches}"
+        )
 
-def build_patch_embed_from_config(cfg):
-    """
-    Build DualPatchEmbed from config object.
-    """
-    norm_layer = nn.LayerNorm if cfg.model.norm_layer.lower() == "layernorm" else nn.LayerNorm
 
+def build_patch_embed_from_config(cfg) -> DualPatchEmbed:
+    """
+    Build DualPatchEmbed from project config.
+    """
     return DualPatchEmbed(
         template_size=cfg.model.template_size,
         search_size=cfg.model.search_size,
         patch_size=cfg.model.patch_size,
         in_chans=cfg.model.in_chans,
         embed_dim=cfg.model.embed_dim,
-        norm_layer=norm_layer,
+        norm_layer=cfg.model.norm_layer,
         flatten=True,
         share_proj=True,
+        bias=True,
     )
 
 
@@ -203,17 +271,25 @@ if __name__ == "__main__":
     from configs.default import get_config
 
     cfg = get_config()
+
     model = build_patch_embed_from_config(cfg)
 
-    template = torch.randn(2, 3, cfg.model.template_size, cfg.model.template_size)
-    search = torch.randn(2, 3, cfg.model.search_size, cfg.model.search_size)
+    template = torch.randn(
+        2, cfg.model.in_chans, cfg.model.template_size, cfg.model.template_size
+    )
+    search = torch.randn(
+        2, cfg.model.in_chans, cfg.model.search_size, cfg.model.search_size
+    )
 
     z_tokens, x_tokens, z_grid, x_grid = model(template, search)
 
-    print("Template tokens shape :", z_tokens.shape)
-    print("Search tokens shape   :", x_tokens.shape)
-    print("Template grid         :", z_grid)
-    print("Search grid           :", x_grid)
+    print("=== Patch Embed Test ===")
+    print("Template input shape :", template.shape)
+    print("Search input shape   :", search.shape)
+    print("Template tokens      :", z_tokens.shape)
+    print("Search tokens        :", x_tokens.shape)
+    print("Template grid        :", z_grid)
+    print("Search grid          :", x_grid)
 
     # expected:
     # template_size=128, patch_size=16 -> 8x8 = 64 tokens
