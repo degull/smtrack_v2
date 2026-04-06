@@ -1,13 +1,17 @@
 # datasets/tracking_dataset.py
-import sys
+
+from __future__ import annotations
+
 import os
+import sys
 
-sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-
+ROOT = os.path.dirname(os.path.dirname(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 import random
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -96,16 +100,6 @@ def list_image_files(seq_dir: str) -> List[str]:
         if lower.endswith(IMG_EXTS):
             files.append(os.path.join(seq_dir, name))
     return files
-
-
-def xywh_to_xyxy(box: np.ndarray) -> np.ndarray:
-    x, y, w, h = box.astype(np.float32)
-    return np.array([x, y, x + w, y + h], dtype=np.float32)
-
-
-def xyxy_to_xywh(box: np.ndarray) -> np.ndarray:
-    x1, y1, x2, y2 = box.astype(np.float32)
-    return np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32)
 
 
 def clip_box_xyxy(box: np.ndarray, w: int, h: int) -> np.ndarray:
@@ -268,8 +262,8 @@ class GOT10KTrackingDataset(Dataset):
         {
             "template": Tensor [3, template_size, template_size],
             "search": Tensor [3, search_size, search_size],
-            "template_bbox": Tensor [4],   # normalized cxcywh in template crop
-            "search_bbox": Tensor [4],     # normalized cxcywh in search crop
+            "template_bbox": Tensor [4],       # normalized cxcywh in template crop
+            "search_bbox": Tensor [4],         # normalized cxcywh in search crop
             "template_bbox_xyxy": Tensor [4],  # pixel xyxy in template crop
             "search_bbox_xyxy": Tensor [4],    # pixel xyxy in search crop
             "template_index": int,
@@ -343,6 +337,8 @@ class GOT10KTrackingDataset(Dataset):
         print(f"  sequences       : {len(self.sequences)}")
         print(f"  usable sequences: {len(self._valid_seq_ids)}")
         print(f"  dataset length  : {self.length}")
+        print(f"  transform       : {self.transform}")
+        print(f"  normalize       : {self.normalize}")
 
     def _build_sequences(self) -> List[SequenceInfo]:
         seq_names = sorted(
@@ -424,7 +420,6 @@ class GOT10KTrackingDataset(Dataset):
         if len(valid) < 2:
             raise RuntimeError(f"Sequence {seq.name} has fewer than 2 valid frames.")
 
-        # Try local temporal neighbor first
         for _ in range(50):
             t_idx = random.choice(valid)
 
@@ -439,33 +434,49 @@ class GOT10KTrackingDataset(Dataset):
                 s_idx = random.choice(candidates)
                 return t_idx, s_idx
 
-        # Fallback: any two valid frames
         pair = random.sample(valid, 2)
         return pair[0], pair[1]
 
     def _load_image(self, path: str) -> Image.Image:
-        img = Image.open(path).convert("RGB")
-        return img
+        return Image.open(path).convert("RGB")
 
     def _apply_transforms(
         self,
         template_img: Image.Image,
         search_img: Image.Image,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        template_t = pil_to_tensor(template_img)
-        search_t = pil_to_tensor(search_img)
+        """
+        Priority:
+            1) If transform is given, use transform(template_img, search_img)
+            2) Else fallback to PIL->Tensor (+ optional normalize)
+        """
+        if self.transform is not None:
+            template_t, search_t = self.transform(template_img, search_img)
+        else:
+            template_t = pil_to_tensor(template_img)
+            search_t = pil_to_tensor(search_img)
 
-        if self.normalize:
+        if not isinstance(template_t, torch.Tensor) or template_t.dim() != 3:
+            raise TypeError(
+                f"transform must return template tensor [C,H,W], got {type(template_t)} "
+                f"with shape {getattr(template_t, 'shape', None)}"
+            )
+        if not isinstance(search_t, torch.Tensor) or search_t.dim() != 3:
+            raise TypeError(
+                f"transform must return search tensor [C,H,W], got {type(search_t)} "
+                f"with shape {getattr(search_t, 'shape', None)}"
+            )
+
+        # Only apply dataset-side normalize if:
+        #   - normalize=True
+        #   - and no external transform is used
+        if self.normalize and self.transform is None:
             template_t = normalize_tensor(template_t, self.mean, self.std)
             search_t = normalize_tensor(search_t, self.mean, self.std)
 
-        if self.transform is not None:
-            template_t, search_t = self.transform(template_t, search_t)
-
         return template_t, search_t
 
-    def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
-        # index is ignored intentionally; we sample randomly for train-style pair generation
+    def __getitem__(self, index: int) -> Dict[str, Any]:
         seq = self._sample_sequence()
         template_idx, search_idx = self._sample_frame_pair(seq)
 
@@ -475,13 +486,13 @@ class GOT10KTrackingDataset(Dataset):
         template_box_xywh = seq.gt[template_idx].copy()
         search_box_xywh = seq.gt[search_idx].copy()
 
-        template_crop, template_box_crop_xyxy, _ = sample_target(
+        template_crop, template_box_crop_xyxy, template_crop_info = sample_target(
             template_img,
             template_box_xywh,
             search_area_factor=self.template_factor,
             output_size=self.template_size,
         )
-        search_crop, search_box_crop_xyxy, _ = sample_target(
+        search_crop, search_box_crop_xyxy, search_crop_info = sample_target(
             search_img,
             search_box_xywh,
             search_area_factor=self.search_factor,
@@ -512,45 +523,94 @@ class GOT10KTrackingDataset(Dataset):
             "absence": torch.tensor([float(seq.absence[search_idx])], dtype=torch.float32),
             "cover": torch.tensor([float(seq.cover[search_idx])], dtype=torch.float32),
             "cut_by_image": torch.tensor([float(seq.cut_by_image[search_idx])], dtype=torch.float32),
+
+            "template_crop_info": template_crop_info,
+            "search_crop_info": search_crop_info,
         }
         return sample
 
 
-def build_tracking_dataset(cfg, split: str = "train", transform=None):
-    return GOT10KTrackingDataset(cfg=cfg, split=split, transform=transform)
+def build_tracking_dataset(cfg, split: str = "train", transform=None, normalize: bool = True):
+    return GOT10KTrackingDataset(
+        cfg=cfg,
+        split=split,
+        transform=transform,
+        normalize=normalize,
+    )
 
 
 if __name__ == "__main__":
+    import sys
+
+    ROOT = os.path.dirname(os.path.dirname(__file__))
+    if ROOT not in sys.path:
+        sys.path.append(ROOT)
+
     from torch.utils.data import DataLoader
     from configs.default import get_config
+    from datasets.transforms import build_train_transforms, build_eval_transforms
 
     cfg = get_config()
 
-    dataset = GOT10KTrackingDataset(cfg, split="train", transform=None, normalize=True)
-    sample = dataset[0]
+    print("\n=== Dataset test: no transform, normalize=True ===")
+    dataset_plain = GOT10KTrackingDataset(cfg, split="train", transform=None, normalize=True)
+    sample_plain = dataset_plain[0]
 
-    print("Single sample")
-    print("  sequence_name      :", sample["sequence_name"])
-    print("  template shape     :", sample["template"].shape)
-    print("  search shape       :", sample["search"].shape)
-    print("  template_bbox      :", sample["template_bbox"])
-    print("  search_bbox        :", sample["search_bbox"])
-    print("  template_bbox_xyxy :", sample["template_bbox_xyxy"])
-    print("  search_bbox_xyxy   :", sample["search_bbox_xyxy"])
-    print("  template_index     :", sample["template_index"])
-    print("  search_index       :", sample["search_index"])
+    print("Single sample (plain)")
+    print("  sequence_name      :", sample_plain["sequence_name"])
+    print("  template shape     :", sample_plain["template"].shape)
+    print("  search shape       :", sample_plain["search"].shape)
+    print("  template_bbox      :", sample_plain["template_bbox"])
+    print("  search_bbox        :", sample_plain["search_bbox"])
+    print("  template_bbox_xyxy :", sample_plain["template_bbox_xyxy"])
+    print("  search_bbox_xyxy   :", sample_plain["search_bbox_xyxy"])
+    print("  template_index     :", sample_plain["template_index"])
+    print("  search_index       :", sample_plain["search_index"])
 
-    loader = DataLoader(
-        dataset,
+    loader_plain = DataLoader(
+        dataset_plain,
         batch_size=cfg.train.batch_size,
         shuffle=False,
         num_workers=0,
     )
+    batch_plain = next(iter(loader_plain))
 
-    batch = next(iter(loader))
+    print("\nBatch (plain)")
+    print("  template shape :", batch_plain["template"].shape)
+    print("  search shape   :", batch_plain["search"].shape)
+    print("  search_bbox    :", batch_plain["search_bbox"].shape)
+    print("  template_bbox  :", batch_plain["template_bbox"].shape)
 
-    print("\nBatch")
-    print("  template shape :", batch["template"].shape)       # [B, 3, 128, 128]
-    print("  search shape   :", batch["search"].shape)         # [B, 3, 256, 256]
-    print("  search_bbox    :", batch["search_bbox"].shape)    # [B, 4]
-    print("  template_bbox  :", batch["template_bbox"].shape)  # [B, 4]
+    print("\n=== Dataset test: train transform, normalize=False ===")
+    train_tf = build_train_transforms(cfg)
+    dataset_train_tf = GOT10KTrackingDataset(
+        cfg,
+        split="train",
+        transform=train_tf,
+        normalize=False,
+    )
+    sample_tf = dataset_train_tf[0]
+
+    print("Single sample (train_tf)")
+    print("  sequence_name  :", sample_tf["sequence_name"])
+    print("  template shape :", sample_tf["template"].shape)
+    print("  search shape   :", sample_tf["search"].shape)
+    print("  template min/max:", sample_tf["template"].min().item(), sample_tf["template"].max().item())
+    print("  search min/max  :", sample_tf["search"].min().item(), sample_tf["search"].max().item())
+
+    print("\n=== Dataset test: eval transform, normalize=False ===")
+    eval_tf = build_eval_transforms(cfg)
+    dataset_eval_tf = GOT10KTrackingDataset(
+        cfg,
+        split="val",
+        transform=eval_tf,
+        normalize=False,
+    )
+    sample_eval = dataset_eval_tf[0]
+
+    print("Single sample (eval_tf)")
+    print("  sequence_name  :", sample_eval["sequence_name"])
+    print("  template shape :", sample_eval["template"].shape)
+    print("  search shape   :", sample_eval["search"].shape)
+    print("  template min/max:", sample_eval["template"].min().item(), sample_eval["template"].max().item())
+    print("  search min/max  :", sample_eval["search"].min().item(), sample_eval["search"].max().item())
