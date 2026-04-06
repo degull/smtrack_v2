@@ -1,0 +1,79 @@
+smtrack_sair/
+├─ models/
+│  ├─ __init__.py
+│  ├─ patch_embed.py
+│  ├─ tgsn.py
+│  ├─ sasm.py
+│  ├─ sasm_block.py
+│  ├─ sasm_backbone.py
+│  ├─ sa_assm.py
+│  ├─ air.py
+│  ├─ box_head.py
+│  └─ smtrack_sair.py
+│
+├─ datasets/
+│  ├─ __init__.py
+│  ├─ tracking_dataset.py
+│  └─ transforms.py
+│
+├─ losses/
+│  ├─ __init__.py
+│  └─ tracking_loss.py
+│
+├─ configs/
+│  └─ default.py
+│
+├─ tests/
+│  ├─ __init__.py
+│  ├─ test_patch_embed.py
+│  ├─ test_tgsn.py
+│  ├─ test_sasm.py
+│  ├─ test_sasm_backbone.py
+│  ├─ test_sa_assm.py
+│  ├─ test_air.py
+│  ├─ test_box_head.py
+│  └─ test_full_model.py
+│
+├─ utils/
+│  ├─ __init__.py
+│  ├─ shape_debug.py
+│  ├─ dummy_input.py
+│  ├─ bbox_ops.py
+│  └─ misc.py
+│
+├─ tools/
+│  ├─ train.py
+│  ├─ test.py
+│  └─ infer.py
+│
+├─ checkpoints/
+├─ logs/
+├─ outputs/
+├─ requirements.txt
+└─ README.md
+
+------------------------------------------------
+
+data 흐름
+template image
+   └─ patch_embed ─┐
+                   ├─> z_t
+search image
+   └─ patch_embed ─┘
+                   └─> z_s
+z_t, z_s
+   └─ tgsn
+       └─> z_s_refined
+z_s_refined, prev_state
+   └─ sasm_backbone
+       ├─> h_base
+       └─> new_state
+h_base
+   └─ sa_assm
+       └─> h_refined
+h_base, h_refined
+   └─ air
+       └─> fused_feature
+fused_feature
+   └─ box_head
+       └─> bbox / score
