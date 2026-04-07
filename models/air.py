@@ -1,51 +1,43 @@
 # models/air.py
 
 from __future__ import annotations
-
+import os
+import sys
 from typing import Dict
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+
+ROOT = os.path.dirname(os.path.dirname(__file__))
+if ROOT not in sys.path:
+    sys.path.append(ROOT)
 
 
 def build_activation(name: str) -> nn.Module:
     name = name.lower()
     if name == "gelu":
         return nn.GELU()
-    elif name == "relu":
+    if name == "relu":
         return nn.ReLU(inplace=True)
-    elif name == "silu" or name == "swish":
+    if name in ["silu", "swish"]:
         return nn.SiLU(inplace=True)
-    elif name == "identity" or name == "none":
+    if name in ["identity", "none"]:
         return nn.Identity()
-    else:
-        raise ValueError(f"Unsupported activation: {name}")
+    raise ValueError(f"Unsupported activation: {name}")
 
 
 class AIR(nn.Module):
     """
     Adaptive Interaction Refinement
+    ------------------------------------------------------------
+    User-described target behavior:
+        F_base   = SASM(Z)
+        F_refine = SA-ASSM(Z)
 
-    Purpose:
-        Perform lightweight adaptive interaction refinement on token features.
+        r = sigmoid(W_r * Pool(Z))
+        F = (1-r) * F_base + r * F_refine
 
-    Inputs:
-        x: [B, N, C]
-
-    Outputs:
-        y: [B, N, C]
-
-    Main idea:
-        1) Normalize tokens
-        2) Build lightweight query/key interaction
-        3) Aggregate global token context
-        4) Generate adaptive gate from local + contextual information
-        5) Residual refinement with learnable scaling
-
-    Notes:
-        - Designed to be lighter than full attention.
-        - Useful as a final token refinement stage before bbox head.
+    Here r is implemented as channel-wise gate [B,1,C].
     """
 
     def __init__(
@@ -54,9 +46,6 @@ class AIR(nn.Module):
         hidden_dim: int = 128,
         act_layer: str = "gelu",
         drop: float = 0.0,
-        qk_dim: int | None = None,
-        use_gate: bool = True,
-        temperature: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -64,168 +53,100 @@ class AIR(nn.Module):
             raise ValueError(f"dim must be > 0, got {dim}")
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim must be > 0, got {hidden_dim}")
-        if temperature <= 0:
-            raise ValueError(f"temperature must be > 0, got {temperature}")
 
         self.dim = dim
         self.hidden_dim = hidden_dim
-        self.qk_dim = qk_dim if qk_dim is not None else max(dim // 2, 32)
-        self.use_gate = use_gate
-        self.temperature = temperature
 
-        self.norm = nn.LayerNorm(dim)
-
-        # lightweight interaction branch
-        self.q_proj = nn.Linear(dim, self.qk_dim, bias=True)
-        self.k_proj = nn.Linear(dim, self.qk_dim, bias=True)
-        self.v_proj = nn.Linear(dim, dim, bias=True)
-
-        # local refinement branch
-        self.local_mlp = nn.Sequential(
-            nn.Linear(dim, hidden_dim, bias=True),
+        # pool statistics from both branches
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(dim * 3, hidden_dim, bias=True),
             build_activation(act_layer),
             nn.Dropout(drop),
             nn.Linear(hidden_dim, dim, bias=True),
+            nn.Sigmoid(),
         )
-
-        # context fusion
-        self.context_proj = nn.Linear(dim, dim, bias=True)
-
-        if use_gate:
-            self.gate_mlp = nn.Sequential(
-                nn.Linear(dim * 2, hidden_dim, bias=True),
-                build_activation(act_layer),
-                nn.Dropout(drop),
-                nn.Linear(hidden_dim, dim, bias=True),
-                nn.Sigmoid(),
-            )
-        else:
-            self.gate_mlp = None
-
-        self.out_proj = nn.Linear(dim, dim, bias=True)
-        self.drop = nn.Dropout(drop)
-
-        # stable residual init
-        self.gamma = nn.Parameter(torch.zeros(1))
 
     def forward(
         self,
-        x: torch.Tensor,
+        base_feat: torch.Tensor,
+        refine_feat: torch.Tensor,
         return_aux: bool = False,
     ):
         """
         Args:
-            x: [B, N, C]
-            return_aux: whether to return debug aux dict
+            base_feat  : [B, N, C] from SASM backbone
+            refine_feat: [B, N, C] from SA-ASSM
 
         Returns:
-            y: [B, N, C]
-            aux (optional): dict
+            fused_feat : [B, N, C]
         """
-        if not isinstance(x, torch.Tensor):
-            raise TypeError(f"x must be torch.Tensor, got {type(x)}")
-        if x.dim() != 3:
-            raise ValueError(f"x must be [B, N, C], got shape {list(x.shape)}")
+        if not isinstance(base_feat, torch.Tensor):
+            raise TypeError(f"base_feat must be torch.Tensor, got {type(base_feat)}")
+        if not isinstance(refine_feat, torch.Tensor):
+            raise TypeError(f"refine_feat must be torch.Tensor, got {type(refine_feat)}")
 
-        B, N, C = x.shape
-        if C != self.dim:
+        if base_feat.dim() != 3 or refine_feat.dim() != 3:
             raise ValueError(
-                f"Input channel mismatch: expected dim={self.dim}, got {C}"
+                f"base_feat/refine_feat must be [B,N,C], got {list(base_feat.shape)}, {list(refine_feat.shape)}"
+            )
+        if base_feat.shape != refine_feat.shape:
+            raise ValueError(
+                f"Shape mismatch: base_feat={list(base_feat.shape)}, refine_feat={list(refine_feat.shape)}"
             )
 
-        x_norm = self.norm(x)  # [B, N, C]
+        B, N, C = base_feat.shape
+        if C != self.dim:
+            raise ValueError(f"expected dim={self.dim}, got {C}")
 
-        q = self.q_proj(x_norm)  # [B, N, D]
-        k = self.k_proj(x_norm)  # [B, N, D]
-        v = self.v_proj(x_norm)  # [B, N, C]
+        pooled_base = base_feat.mean(dim=1)                        # [B,C]
+        pooled_refine = refine_feat.mean(dim=1)                    # [B,C]
+        pooled_diff = (refine_feat - base_feat).abs().mean(dim=1)  # [B,C]
 
-        q = F.normalize(q, dim=-1)
-        k = F.normalize(k, dim=-1)
+        gate_input = torch.cat([pooled_base, pooled_refine, pooled_diff], dim=-1)  # [B,3C]
+        r = self.gate_mlp(gate_input).unsqueeze(1)                                     # [B,1,C]
 
-        attn_scores = torch.matmul(q, k.transpose(-2, -1)) / self.temperature  # [B, N, N]
-        attn = F.softmax(attn_scores, dim=-1)
-        attn = torch.nan_to_num(attn, nan=0.0, posinf=0.0, neginf=0.0)
-
-        global_context = torch.matmul(attn, v)           # [B, N, C]
-        global_context = self.context_proj(global_context)
-
-        local_update = self.local_mlp(x_norm)            # [B, N, C]
-
-        fused_context = local_update + global_context    # [B, N, C]
-
-        if self.use_gate:
-            gate_input = torch.cat([x, fused_context], dim=-1)  # [B, N, 2C]
-            gate = self.gate_mlp(gate_input)                    # [B, N, C]
-            refined = gate * fused_context
-        else:
-            gate = None
-            refined = fused_context
-
-        update = self.out_proj(refined)
-        update = self.drop(update)
-
-        y = x + self.gamma * update
+        fused = (1.0 - r) * base_feat + r * refine_feat                                # [B,N,C]
 
         if return_aux:
             aux: Dict[str, torch.Tensor] = {
-                "attn_scores": attn_scores,        # [B, N, N]
-                "attn": attn,                      # [B, N, N]
-                "global_context": global_context,  # [B, N, C]
-                "local_update": local_update,      # [B, N, C]
-                "fused_context": fused_context,    # [B, N, C]
-                "gamma": self.gamma.detach(),
+                "pooled_base": pooled_base,      # [B,C]
+                "pooled_refine": pooled_refine,  # [B,C]
+                "pooled_diff": pooled_diff,      # [B,C]
+                "gate": r,                       # [B,1,C]
             }
-            if gate is not None:
-                aux["gate"] = gate
-            return y, aux
+            return fused, aux
 
-        return y
+        return fused
 
     def extra_repr(self) -> str:
-        return (
-            f"dim={self.dim}, hidden_dim={self.hidden_dim}, "
-            f"qk_dim={self.qk_dim}, use_gate={self.use_gate}, "
-            f"temperature={self.temperature}"
-        )
+        return f"dim={self.dim}, hidden_dim={self.hidden_dim}"
 
 
 def build_air_from_config(cfg) -> AIR:
     return AIR(
         dim=cfg.model.embed_dim,
-        hidden_dim=cfg.model.air_hidden_dim,
-        act_layer=cfg.model.act_layer,
-        drop=cfg.model.air_dropout,
-        qk_dim=max(cfg.model.embed_dim // 2, 32),
-        use_gate=True,
-        temperature=1.0,
+        hidden_dim=getattr(cfg.model, "air_hidden_dim", max(cfg.model.embed_dim // 2, 64)),
+        act_layer=getattr(cfg.model, "act_layer", "gelu"),
+        drop=getattr(cfg.model, "air_dropout", 0.0),
     )
 
 
 if __name__ == "__main__":
-    import os
-    import sys
-
-    ROOT = os.path.dirname(os.path.dirname(__file__))
-    if ROOT not in sys.path:
-        sys.path.append(ROOT)
-
     from configs.default import get_config
 
     cfg = get_config()
     model = build_air_from_config(cfg)
 
-    x = torch.randn(2, 256, cfg.model.embed_dim)
+    base_feat = torch.randn(2, 256, cfg.model.embed_dim)
+    refine_feat = torch.randn(2, 256, cfg.model.embed_dim)
 
-    y, aux = model(x, return_aux=True)
+    fused, aux = model(base_feat, refine_feat, return_aux=True)
 
     print("=== AIR Test ===")
-    print("input x         :", x.shape)
-    print("output y        :", y.shape)
-    print("attn_scores     :", aux["attn_scores"].shape)
-    print("attn            :", aux["attn"].shape)
-    print("global_context  :", aux["global_context"].shape)
-    print("local_update    :", aux["local_update"].shape)
-    print("fused_context   :", aux["fused_context"].shape)
-    if "gate" in aux:
-        print("gate            :", aux["gate"].shape)
-    print("gamma           :", aux["gamma"].shape)
+    print("base_feat        :", base_feat.shape)
+    print("refine_feat      :", refine_feat.shape)
+    print("fused            :", fused.shape)
+    print("pooled_base      :", aux["pooled_base"].shape)
+    print("pooled_refine    :", aux["pooled_refine"].shape)
+    print("pooled_diff      :", aux["pooled_diff"].shape)
+    print("gate             :", aux["gate"].shape)
