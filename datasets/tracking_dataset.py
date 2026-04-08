@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 
@@ -11,7 +12,7 @@ if ROOT not in sys.path:
 
 import random
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -23,9 +24,6 @@ IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 
 
 def pil_to_tensor(img: Image.Image) -> torch.Tensor:
-    """
-    PIL Image -> float tensor [C, H, W] in [0, 1]
-    """
     arr = np.array(img, dtype=np.float32) / 255.0
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
@@ -38,9 +36,6 @@ def normalize_tensor(
     mean: Tuple[float, float, float],
     std: Tuple[float, float, float],
 ) -> torch.Tensor:
-    """
-    x: [3, H, W]
-    """
     mean_t = torch.tensor(mean, dtype=x.dtype, device=x.device).view(3, 1, 1)
     std_t = torch.tensor(std, dtype=x.dtype, device=x.device).view(3, 1, 1)
     return (x - mean_t) / std_t
@@ -52,10 +47,6 @@ def load_text_lines(path: str) -> List[str]:
 
 
 def load_bbox_txt(path: str) -> np.ndarray:
-    """
-    GOT-10K groundtruth.txt
-    Each line: x,y,w,h
-    """
     bboxes = []
     lines = load_text_lines(path)
     for line in lines:
@@ -69,9 +60,6 @@ def load_bbox_txt(path: str) -> np.ndarray:
 
 
 def load_label_file(path: str, default_len: int, default_value: float = 0.0) -> np.ndarray:
-    """
-    Loads one scalar per line. If file missing, fills default.
-    """
     if not os.path.isfile(path):
         return np.full((default_len,), default_value, dtype=np.float32)
 
@@ -126,44 +114,46 @@ def is_valid_bbox_xywh(box: np.ndarray, min_size: float = 1.0) -> bool:
     return True
 
 
-def sample_target(
+def clip_box_xywh(box: np.ndarray, img_w: int, img_h: int, min_size: float = 2.0) -> np.ndarray:
+    x, y, w, h = box.astype(np.float32)
+
+    w = max(float(w), min_size)
+    h = max(float(h), min_size)
+
+    x1 = x
+    y1 = y
+    x2 = x + w
+    y2 = y + h
+
+    x1 = np.clip(x1, 0.0, max(0.0, img_w - 1.0))
+    y1 = np.clip(y1, 0.0, max(0.0, img_h - 1.0))
+    x2 = np.clip(x2, x1 + min_size, max(x1 + min_size, float(img_w)))
+    y2 = np.clip(y2, y1 + min_size, max(y1 + min_size, float(img_h)))
+
+    w_new = max(x2 - x1, min_size)
+    h_new = max(y2 - y1, min_size)
+
+    if x1 + w_new > img_w:
+        x1 = max(0.0, img_w - w_new)
+    if y1 + h_new > img_h:
+        y1 = max(0.0, img_h - h_new)
+
+    return np.array([x1, y1, w_new, h_new], dtype=np.float32)
+
+
+def _crop_with_padding(
     image: Image.Image,
-    bbox_xywh: np.ndarray,
-    search_area_factor: float,
-    output_size: int,
-) -> Tuple[Image.Image, np.ndarray, Dict[str, float]]:
-    """
-    Simplified SiamFC-style crop.
-
-    Args:
-        image: PIL image
-        bbox_xywh: [x, y, w, h] in original image pixel coordinates
-        search_area_factor: template_factor or search_factor
-        output_size: output crop size
-
-    Returns:
-        crop_pil: resized crop PIL image
-        bbox_in_crop_xyxy: bbox in resized crop coordinates
-        crop_info: dict with crop geometry
-    """
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> Tuple[Image.Image, int, int, int, int, float, float, float, float]:
     img_w, img_h = image.size
-    x, y, w, h = bbox_xywh.astype(np.float32)
 
-    cx = x + 0.5 * w
-    cy = y + 0.5 * h
-
-    crop_size = float(np.sqrt(max(w * h, 1.0)) * search_area_factor)
-    crop_size = max(crop_size, 2.0)
-
-    x1 = cx - crop_size / 2.0
-    y1 = cy - crop_size / 2.0
-    x2 = cx + crop_size / 2.0
-    y2 = cy + crop_size / 2.0
-
-    left_pad = int(max(0.0, -x1))
-    top_pad = int(max(0.0, -y1))
-    right_pad = int(max(0.0, x2 - img_w))
-    bottom_pad = int(max(0.0, y2 - img_h))
+    left_pad = int(max(0.0, math.ceil(-x1)))
+    top_pad = int(max(0.0, math.ceil(-y1)))
+    right_pad = int(max(0.0, math.ceil(x2 - img_w)))
+    bottom_pad = int(max(0.0, math.ceil(y2 - img_h)))
 
     if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
         img_np = np.array(image)
@@ -205,6 +195,31 @@ def sample_target(
         )
     )
 
+    return crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad
+
+
+def sample_target(
+    image: Image.Image,
+    bbox_xywh: np.ndarray,
+    search_area_factor: float,
+    output_size: int,
+) -> Tuple[Image.Image, np.ndarray, Dict[str, float]]:
+    x, y, w, h = bbox_xywh.astype(np.float32)
+
+    cx = x + 0.5 * w
+    cy = y + 0.5 * h
+
+    crop_size = float(np.sqrt(max(w * h, 1.0)) * search_area_factor)
+    crop_size = max(crop_size, 2.0)
+
+    x1 = cx - crop_size / 2.0
+    y1 = cy - crop_size / 2.0
+    x2 = cx + crop_size / 2.0
+    y2 = cy + crop_size / 2.0
+
+    crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad = _crop_with_padding(
+        image, x1, y1, x2, y2
+    )
     crop = crop.resize((output_size, output_size), Image.BILINEAR)
 
     scale_x = output_size / max((x2_pad - x1_pad), 1e-6)
@@ -219,6 +234,7 @@ def sample_target(
     bbox_in_crop = clip_box_xyxy(bbox_in_crop, output_size, output_size)
 
     crop_info = {
+        "crop_mode": "gt_center",
         "crop_x1": float(x1),
         "crop_y1": float(y1),
         "crop_x2": float(x2),
@@ -228,6 +244,111 @@ def sample_target(
         "top_pad": float(top_pad),
         "right_pad": float(right_pad),
         "bottom_pad": float(bottom_pad),
+    }
+    return crop, bbox_in_crop, crop_info
+
+
+def jitter_bbox_for_search(
+    bbox_xywh: np.ndarray,
+    img_w: int,
+    img_h: int,
+    center_jitter_factor: float = 0.25,
+    scale_jitter_factor: float = 0.12,
+    aspect_jitter_factor: float = 0.10,
+    box_perturb_factor: float = 0.10,
+    min_box_size: float = 2.0,
+) -> np.ndarray:
+    x, y, w, h = bbox_xywh.astype(np.float32)
+
+    w = max(float(w), min_box_size)
+    h = max(float(h), min_box_size)
+
+    cx = x + 0.5 * w
+    cy = y + 0.5 * h
+
+    cx += np.random.randn() * center_jitter_factor * w
+    cy += np.random.randn() * center_jitter_factor * h
+
+    scale_noise = float(np.exp(np.random.randn() * scale_jitter_factor))
+    w *= scale_noise
+    h *= scale_noise
+
+    aspect_noise = float(np.exp(np.random.randn() * aspect_jitter_factor))
+    w *= math.sqrt(aspect_noise)
+    h /= math.sqrt(aspect_noise)
+
+    cx += np.random.randn() * box_perturb_factor * w
+    cy += np.random.randn() * box_perturb_factor * h
+    w *= max(0.2, 1.0 + np.random.randn() * box_perturb_factor)
+    h *= max(0.2, 1.0 + np.random.randn() * box_perturb_factor)
+
+    w = max(float(w), min_box_size)
+    h = max(float(h), min_box_size)
+
+    x_new = cx - 0.5 * w
+    y_new = cy - 0.5 * h
+
+    out = np.array([x_new, y_new, w, h], dtype=np.float32)
+    out = clip_box_xywh(out, img_w=img_w, img_h=img_h, min_size=min_box_size)
+    return out
+
+
+def sample_target_with_reference(
+    image: Image.Image,
+    gt_bbox_xywh: np.ndarray,
+    reference_bbox_xywh: np.ndarray,
+    search_area_factor: float,
+    output_size: int,
+) -> Tuple[Image.Image, np.ndarray, Dict[str, float]]:
+    x_ref, y_ref, w_ref, h_ref = reference_bbox_xywh.astype(np.float32)
+    x_gt, y_gt, w_gt, h_gt = gt_bbox_xywh.astype(np.float32)
+
+    cx_ref = x_ref + 0.5 * w_ref
+    cy_ref = y_ref + 0.5 * h_ref
+
+    crop_size = float(np.sqrt(max(w_ref * h_ref, 1.0)) * search_area_factor)
+    crop_size = max(crop_size, 2.0)
+
+    x1 = cx_ref - crop_size / 2.0
+    y1 = cy_ref - crop_size / 2.0
+    x2 = cx_ref + crop_size / 2.0
+    y2 = cy_ref + crop_size / 2.0
+
+    crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad = _crop_with_padding(
+        image, x1, y1, x2, y2
+    )
+    crop = crop.resize((output_size, output_size), Image.BILINEAR)
+
+    scale_x = output_size / max((x2_pad - x1_pad), 1e-6)
+    scale_y = output_size / max((y2_pad - y1_pad), 1e-6)
+
+    bbox_x1 = (x_gt + left_pad - x1_pad) * scale_x
+    bbox_y1 = (y_gt + top_pad - y1_pad) * scale_y
+    bbox_x2 = (x_gt + w_gt + left_pad - x1_pad) * scale_x
+    bbox_y2 = (y_gt + h_gt + top_pad - y1_pad) * scale_y
+
+    bbox_in_crop = np.array([bbox_x1, bbox_y1, bbox_x2, bbox_y2], dtype=np.float32)
+    bbox_in_crop = clip_box_xyxy(bbox_in_crop, output_size, output_size)
+
+    crop_info = {
+        "crop_mode": "reference_center",
+        "crop_x1": float(x1),
+        "crop_y1": float(y1),
+        "crop_x2": float(x2),
+        "crop_y2": float(y2),
+        "crop_size": float(crop_size),
+        "left_pad": float(left_pad),
+        "top_pad": float(top_pad),
+        "right_pad": float(right_pad),
+        "bottom_pad": float(bottom_pad),
+        "reference_x": float(x_ref),
+        "reference_y": float(y_ref),
+        "reference_w": float(w_ref),
+        "reference_h": float(h_ref),
+        "gt_x": float(x_gt),
+        "gt_y": float(y_gt),
+        "gt_w": float(w_gt),
+        "gt_h": float(h_gt),
     }
     return crop, bbox_in_crop, crop_info
 
@@ -256,24 +377,32 @@ class SequenceInfo:
 
 class GOT10KTrackingDataset(Dataset):
     """
-    GOT-10K dataset for template-search pair training.
+    Sequence-aware GOT-10K dataset.
 
-    Returns a dict:
-        {
-            "template": Tensor [3, template_size, template_size],
-            "search": Tensor [3, search_size, search_size],
-            "template_bbox": Tensor [4],       # normalized cxcywh in template crop
-            "search_bbox": Tensor [4],         # normalized cxcywh in search crop
-            "template_bbox_xyxy": Tensor [4],  # pixel xyxy in template crop
-            "search_bbox_xyxy": Tensor [4],    # pixel xyxy in search crop
-            "template_index": int,
-            "search_index": int,
-            "sequence_name": str,
-            "valid": Tensor [1],
-            "absence": Tensor [1],
-            "cover": Tensor [1],
-            "cut_by_image": Tensor [1],
-        }
+    Main outputs:
+        template:
+            [3,Ht,Wt] if num_templates == 1
+            [Tt,3,Ht,Wt] if num_templates > 1
+
+        search_seq:
+            [Ts,3,Hs,Ws]
+
+        search_bbox_seq:
+            [Ts,4] normalized cxcywh
+
+        search_template_seq:
+            [Ts,3,Ht,Wt]
+            template-sized crops from each search frame GT target,
+            used for template-update training.
+
+        valid_seq:
+            [Ts,1]
+
+    Compatibility outputs:
+        search:
+            last search tensor [3,Hs,Ws]
+        search_bbox:
+            last search bbox [4]
     """
 
     def __init__(
@@ -318,6 +447,18 @@ class GOT10KTrackingDataset(Dataset):
         self.mean = tuple(cfg.data.mean)
         self.std = tuple(cfg.data.std)
 
+        self.num_templates = int(getattr(cfg.data, "num_templates", 1))
+        self.sequence_length = int(getattr(cfg.data, "sequence_length", 3))
+        self.return_sequence = bool(getattr(cfg.data, "return_sequence", True))
+
+        self.enable_search_noise = bool(getattr(cfg.data, "enable_search_noise", True))
+        self.search_noise_prob = float(getattr(cfg.data, "search_noise_prob", 1.0))
+        self.center_jitter_factor = float(getattr(cfg.data, "center_jitter_factor", 0.25))
+        self.scale_jitter_factor = float(getattr(cfg.data, "scale_jitter_factor", 0.12))
+        self.aspect_jitter_factor = float(getattr(cfg.data, "aspect_jitter_factor", 0.10))
+        self.box_perturb_factor = float(getattr(cfg.data, "box_perturb_factor", 0.10))
+        self.min_box_size = float(getattr(cfg.data, "min_box_size", 2.0))
+
         if not os.path.isdir(self.split_dir):
             raise FileNotFoundError(f"Split directory not found: {self.split_dir}")
 
@@ -325,20 +466,34 @@ class GOT10KTrackingDataset(Dataset):
         if len(self.sequences) == 0:
             raise RuntimeError(f"No valid sequences found in {self.split_dir}")
 
+        min_needed = self.num_templates + self.sequence_length
         self._valid_seq_ids = [
-            i for i, seq in enumerate(self.sequences) if len(seq.valid_indices) >= 2
+            i for i, seq in enumerate(self.sequences)
+            if len(seq.valid_indices) >= max(2, min_needed)
         ]
         if len(self._valid_seq_ids) == 0:
-            raise RuntimeError(f"No sequences with >=2 valid frames found in {self.split_dir}")
+            raise RuntimeError(
+                f"No sequences with >={min_needed} valid frames found in {self.split_dir}"
+            )
 
         print(f"[GOT10KTrackingDataset]")
-        print(f"  split           : {self.split}")
-        print(f"  split_dir       : {self.split_dir}")
-        print(f"  sequences       : {len(self.sequences)}")
-        print(f"  usable sequences: {len(self._valid_seq_ids)}")
-        print(f"  dataset length  : {self.length}")
-        print(f"  transform       : {self.transform}")
-        print(f"  normalize       : {self.normalize}")
+        print(f"  split                 : {self.split}")
+        print(f"  split_dir             : {self.split_dir}")
+        print(f"  sequences             : {len(self.sequences)}")
+        print(f"  usable sequences      : {len(self._valid_seq_ids)}")
+        print(f"  dataset length        : {self.length}")
+        print(f"  transform             : {self.transform}")
+        print(f"  normalize             : {self.normalize}")
+        print(f"  return_sequence       : {self.return_sequence}")
+        print(f"  num_templates         : {self.num_templates}")
+        print(f"  sequence_length       : {self.sequence_length}")
+        print(f"  enable_search_noise   : {self.enable_search_noise}")
+        print(f"  search_noise_prob     : {self.search_noise_prob}")
+        print(f"  center_jitter_factor  : {self.center_jitter_factor}")
+        print(f"  scale_jitter_factor   : {self.scale_jitter_factor}")
+        print(f"  aspect_jitter_factor  : {self.aspect_jitter_factor}")
+        print(f"  box_perturb_factor    : {self.box_perturb_factor}")
+        print(f"  min_box_size          : {self.min_box_size}")
 
     def _build_sequences(self) -> List[SequenceInfo]:
         seq_names = sorted(
@@ -415,41 +570,91 @@ class GOT10KTrackingDataset(Dataset):
         seq_id = random.choice(self._valid_seq_ids)
         return self.sequences[seq_id]
 
-    def _sample_frame_pair(self, seq: SequenceInfo) -> Tuple[int, int]:
-        valid = seq.valid_indices
-        if len(valid) < 2:
-            raise RuntimeError(f"Sequence {seq.name} has fewer than 2 valid frames.")
-
-        for _ in range(50):
-            t_idx = random.choice(valid)
-
-            low = max(0, t_idx - self.max_gap)
-            high = min(len(seq.image_paths) - 1, t_idx + self.max_gap)
-
-            candidates = [
-                j for j in valid
-                if low <= j <= high and abs(j - t_idx) >= self.min_gap
-            ]
-            if len(candidates) > 0:
-                s_idx = random.choice(candidates)
-                return t_idx, s_idx
-
-        pair = random.sample(valid, 2)
-        return pair[0], pair[1]
-
     def _load_image(self, path: str) -> Image.Image:
         return Image.open(path).convert("RGB")
 
-    def _apply_transforms(
+    def _should_apply_search_noise(self) -> bool:
+        if self.split != "train":
+            return False
+        if not self.enable_search_noise:
+            return False
+        return random.random() < self.search_noise_prob
+
+    def _make_search_reference_box(
+        self,
+        gt_box_xywh: np.ndarray,
+        search_img: Image.Image,
+    ) -> Tuple[np.ndarray, float]:
+        img_w, img_h = search_img.size
+
+        if self._should_apply_search_noise():
+            ref_box = jitter_bbox_for_search(
+                gt_box_xywh,
+                img_w=img_w,
+                img_h=img_h,
+                center_jitter_factor=self.center_jitter_factor,
+                scale_jitter_factor=self.scale_jitter_factor,
+                aspect_jitter_factor=self.aspect_jitter_factor,
+                box_perturb_factor=self.box_perturb_factor,
+                min_box_size=self.min_box_size,
+            )
+            return ref_box, 1.0
+
+        ref_box = clip_box_xywh(
+            gt_box_xywh.copy(),
+            img_w=img_w,
+            img_h=img_h,
+            min_size=self.min_box_size,
+        )
+        return ref_box, 0.0
+
+    def _sample_clip_indices(self, seq: SequenceInfo) -> Tuple[List[int], List[int]]:
+        valid = sorted(seq.valid_indices)
+        total_needed = self.num_templates + self.sequence_length
+
+        if len(valid) < total_needed:
+            raise RuntimeError(
+                f"Sequence {seq.name} has insufficient valid frames: "
+                f"{len(valid)} < {total_needed}"
+            )
+
+        for _ in range(100):
+            start_pos = random.randint(self.num_templates, len(valid) - self.sequence_length)
+
+            template_positions = list(range(start_pos - self.num_templates, start_pos))
+            search_positions = list(range(start_pos, start_pos + self.sequence_length))
+
+            template_indices = [valid[p] for p in template_positions]
+            search_indices = [valid[p] for p in search_positions]
+
+            all_indices = template_indices + search_indices
+
+            ok = True
+            for i in range(1, len(all_indices)):
+                gap = abs(all_indices[i] - all_indices[i - 1])
+                if gap < self.min_gap:
+                    ok = False
+                    break
+                if gap > max(self.max_gap, self.min_gap):
+                    ok = False
+                    break
+
+            if ok:
+                return template_indices, search_indices
+
+        start_pos = random.randint(self.num_templates, len(valid) - self.sequence_length)
+        template_positions = list(range(start_pos - self.num_templates, start_pos))
+        search_positions = list(range(start_pos, start_pos + self.sequence_length))
+
+        template_indices = [valid[p] for p in template_positions]
+        search_indices = [valid[p] for p in search_positions]
+        return template_indices, search_indices
+
+    def _apply_transforms_single_pair(
         self,
         template_img: Image.Image,
         search_img: Image.Image,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Priority:
-            1) If transform is given, use transform(template_img, search_img)
-            2) Else fallback to PIL->Tensor (+ optional normalize)
-        """
         if self.transform is not None:
             template_t, search_t = self.transform(template_img, search_img)
         else:
@@ -467,66 +672,246 @@ class GOT10KTrackingDataset(Dataset):
                 f"with shape {getattr(search_t, 'shape', None)}"
             )
 
-        # Only apply dataset-side normalize if:
-        #   - normalize=True
-        #   - and no external transform is used
         if self.normalize and self.transform is None:
             template_t = normalize_tensor(template_t, self.mean, self.std)
             search_t = normalize_tensor(search_t, self.mean, self.std)
 
         return template_t, search_t
 
+    def _apply_sequence_transforms(
+        self,
+        template_crops: List[Image.Image],
+        search_crops: List[Image.Image],
+        search_template_crops: List[Image.Image],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Reuse existing pair-transform API.
+
+        Output:
+            template_tensor:
+                [C,H,W] if num_templates == 1
+                [Tt,C,H,W] if num_templates > 1
+
+            search_seq_tensor:
+                [Ts,C,H,W]
+
+            search_template_seq_tensor:
+                [Ts,C,Ht,Wt]
+        """
+        if self.transform is None:
+            template_tensors = [pil_to_tensor(x) for x in template_crops]
+            search_tensors = [pil_to_tensor(x) for x in search_crops]
+            search_template_tensors = [pil_to_tensor(x) for x in search_template_crops]
+
+            if self.normalize:
+                template_tensors = [normalize_tensor(x, self.mean, self.std) for x in template_tensors]
+                search_tensors = [normalize_tensor(x, self.mean, self.std) for x in search_tensors]
+                search_template_tensors = [
+                    normalize_tensor(x, self.mean, self.std) for x in search_template_tensors
+                ]
+        else:
+            ref_search = search_crops[0]
+            ref_template = template_crops[0]
+
+            template_tensors = []
+            for template_img in template_crops:
+                t_t, _ = self._apply_transforms_single_pair(template_img, ref_search)
+                template_tensors.append(t_t)
+
+            search_tensors = []
+            for search_img in search_crops:
+                _, s_t = self._apply_transforms_single_pair(ref_template, search_img)
+                search_tensors.append(s_t)
+
+            search_template_tensors = []
+            for upd_template_img in search_template_crops:
+                t_t, _ = self._apply_transforms_single_pair(upd_template_img, ref_search)
+                search_template_tensors.append(t_t)
+
+        if self.num_templates == 1:
+            template_tensor = template_tensors[0]
+        else:
+            template_tensor = torch.stack(template_tensors, dim=0)
+
+        search_seq_tensor = torch.stack(search_tensors, dim=0)
+        search_template_seq_tensor = torch.stack(search_template_tensors, dim=0)
+        return template_tensor, search_seq_tensor, search_template_seq_tensor
+
     def __getitem__(self, index: int) -> Dict[str, Any]:
         seq = self._sample_sequence()
-        template_idx, search_idx = self._sample_frame_pair(seq)
+        template_indices, search_indices = self._sample_clip_indices(seq)
 
-        template_img = self._load_image(seq.image_paths[template_idx])
-        search_img = self._load_image(seq.image_paths[search_idx])
+        template_imgs = [self._load_image(seq.image_paths[i]) for i in template_indices]
+        search_imgs = [self._load_image(seq.image_paths[i]) for i in search_indices]
 
-        template_box_xywh = seq.gt[template_idx].copy()
-        search_box_xywh = seq.gt[search_idx].copy()
+        template_boxes_xywh = [seq.gt[i].copy() for i in template_indices]
+        search_boxes_xywh = [seq.gt[i].copy() for i in search_indices]
 
-        template_crop, template_box_crop_xyxy, template_crop_info = sample_target(
-            template_img,
-            template_box_xywh,
-            search_area_factor=self.template_factor,
-            output_size=self.template_size,
+        template_crops: List[Image.Image] = []
+        template_boxes_crop_xyxy: List[np.ndarray] = []
+        template_crop_infos: List[Dict[str, float]] = []
+
+        for img, box_xywh in zip(template_imgs, template_boxes_xywh):
+            crop, box_crop_xyxy, crop_info = sample_target(
+                img,
+                box_xywh,
+                search_area_factor=self.template_factor,
+                output_size=self.template_size,
+            )
+            template_crops.append(crop)
+            template_boxes_crop_xyxy.append(box_crop_xyxy)
+            template_crop_infos.append(crop_info)
+
+        search_crops: List[Image.Image] = []
+        search_boxes_crop_xyxy: List[np.ndarray] = []
+        search_crop_infos: List[Dict[str, float]] = []
+        search_reference_boxes_xywh: List[np.ndarray] = []
+        search_noise_flags: List[float] = []
+
+        # template-sized update candidates from search frames
+        search_template_crops: List[Image.Image] = []
+
+        for img, gt_box_xywh in zip(search_imgs, search_boxes_xywh):
+            # search crop for tracking
+            ref_box_xywh, noise_flag = self._make_search_reference_box(gt_box_xywh, img)
+            crop, box_crop_xyxy, crop_info = sample_target_with_reference(
+                img,
+                gt_bbox_xywh=gt_box_xywh,
+                reference_bbox_xywh=ref_box_xywh,
+                search_area_factor=self.search_factor,
+                output_size=self.search_size,
+            )
+
+            # template update crop from GT target
+            upd_crop, _, _ = sample_target(
+                img,
+                gt_box_xywh,
+                search_area_factor=self.template_factor,
+                output_size=self.template_size,
+            )
+
+            search_crops.append(crop)
+            search_boxes_crop_xyxy.append(box_crop_xyxy)
+            search_crop_infos.append(crop_info)
+            search_reference_boxes_xywh.append(ref_box_xywh)
+            search_noise_flags.append(noise_flag)
+            search_template_crops.append(upd_crop)
+
+        template_tensor, search_seq_tensor, search_template_seq_tensor = self._apply_sequence_transforms(
+            template_crops=template_crops,
+            search_crops=search_crops,
+            search_template_crops=search_template_crops,
         )
-        search_crop, search_box_crop_xyxy, search_crop_info = sample_target(
-            search_img,
-            search_box_xywh,
-            search_area_factor=self.search_factor,
-            output_size=self.search_size,
+
+        template_boxes_norm = [
+            xyxy_to_cxcywh_norm(box_xyxy, self.template_size)
+            for box_xyxy in template_boxes_crop_xyxy
+        ]
+        search_boxes_norm = [
+            xyxy_to_cxcywh_norm(box_xyxy, self.search_size)
+            for box_xyxy in search_boxes_crop_xyxy
+        ]
+
+        template_bbox_xyxy_tensor = torch.tensor(
+            np.stack(template_boxes_crop_xyxy, axis=0), dtype=torch.float32
+        )
+        template_bbox_tensor = torch.tensor(
+            np.stack(template_boxes_norm, axis=0), dtype=torch.float32
         )
 
-        template_tensor, search_tensor = self._apply_transforms(template_crop, search_crop)
+        search_bbox_xyxy_seq = torch.tensor(
+            np.stack(search_boxes_crop_xyxy, axis=0), dtype=torch.float32
+        )
+        search_bbox_seq = torch.tensor(
+            np.stack(search_boxes_norm, axis=0), dtype=torch.float32
+        )
 
-        template_box_norm = xyxy_to_cxcywh_norm(template_box_crop_xyxy, self.template_size)
-        search_box_norm = xyxy_to_cxcywh_norm(search_box_crop_xyxy, self.search_size)
+        valid_seq = torch.ones((self.sequence_length, 1), dtype=torch.float32)
+
+        search_reference_bbox_seq = torch.tensor(
+            np.stack(search_reference_boxes_xywh, axis=0), dtype=torch.float32
+        )
+        search_gt_bbox_xywh_seq = torch.tensor(
+            np.stack(search_boxes_xywh, axis=0), dtype=torch.float32
+        )
+        search_noise_applied_seq = torch.tensor(
+            np.array(search_noise_flags, dtype=np.float32).reshape(-1, 1),
+            dtype=torch.float32,
+        )
+
+        absence_seq = torch.tensor(
+            np.array([float(seq.absence[i]) for i in search_indices], dtype=np.float32).reshape(-1, 1),
+            dtype=torch.float32,
+        )
+        cover_seq = torch.tensor(
+            np.array([float(seq.cover[i]) for i in search_indices], dtype=np.float32).reshape(-1, 1),
+            dtype=torch.float32,
+        )
+        cut_by_image_seq = torch.tensor(
+            np.array([float(seq.cut_by_image[i]) for i in search_indices], dtype=np.float32).reshape(-1, 1),
+            dtype=torch.float32,
+        )
+
+        if self.num_templates == 1:
+            template_bbox_out = template_bbox_tensor[0]
+            template_bbox_xyxy_out = template_bbox_xyxy_tensor[0]
+            template_index_out = torch.tensor(template_indices[0], dtype=torch.long)
+        else:
+            template_bbox_out = template_bbox_tensor
+            template_bbox_xyxy_out = template_bbox_xyxy_tensor
+            template_index_out = torch.tensor(template_indices, dtype=torch.long)
+
+        search_last = search_seq_tensor[-1]
+        search_bbox_last = search_bbox_seq[-1]
+        search_bbox_xyxy_last = search_bbox_xyxy_seq[-1]
+        search_index_last = torch.tensor(search_indices[-1], dtype=torch.long)
 
         sample = {
-            "template": template_tensor,  # [3, Ht, Wt]
-            "search": search_tensor,      # [3, Hs, Ws]
+            # main sequence outputs
+            "template": template_tensor,
+            "search_seq": search_seq_tensor,
+            "search_bbox_seq": search_bbox_seq,
+            "search_bbox_xyxy_seq": search_bbox_xyxy_seq,
+            "search_template_seq": search_template_seq_tensor,
+            "valid_seq": valid_seq,
 
-            "template_bbox": torch.tensor(template_box_norm, dtype=torch.float32),
-            "search_bbox": torch.tensor(search_box_norm, dtype=torch.float32),
+            # compatibility outputs (last step)
+            "search": search_last,
+            "search_bbox": search_bbox_last,
+            "search_bbox_xyxy": search_bbox_xyxy_last,
 
-            "template_bbox_xyxy": torch.tensor(template_box_crop_xyxy, dtype=torch.float32),
-            "search_bbox_xyxy": torch.tensor(search_box_crop_xyxy, dtype=torch.float32),
+            "template_bbox": template_bbox_out,
+            "template_bbox_xyxy": template_bbox_xyxy_out,
 
-            "template_index": torch.tensor(template_idx, dtype=torch.long),
-            "search_index": torch.tensor(search_idx, dtype=torch.long),
+            "template_index": template_index_out,
+            "search_index": search_index_last,
+
+            "template_indices": torch.tensor(template_indices, dtype=torch.long),
+            "search_indices": torch.tensor(search_indices, dtype=torch.long),
 
             "sequence_name": seq.name,
 
             "valid": torch.tensor([1.0], dtype=torch.float32),
-            "absence": torch.tensor([float(seq.absence[search_idx])], dtype=torch.float32),
-            "cover": torch.tensor([float(seq.cover[search_idx])], dtype=torch.float32),
-            "cut_by_image": torch.tensor([float(seq.cut_by_image[search_idx])], dtype=torch.float32),
+            "absence": torch.tensor([float(seq.absence[search_indices[-1]])], dtype=torch.float32),
+            "cover": torch.tensor([float(seq.cover[search_indices[-1]])], dtype=torch.float32),
+            "cut_by_image": torch.tensor([float(seq.cut_by_image[search_indices[-1]])], dtype=torch.float32),
 
-            "template_crop_info": template_crop_info,
-            "search_crop_info": search_crop_info,
+            "absence_seq": absence_seq,
+            "cover_seq": cover_seq,
+            "cut_by_image_seq": cut_by_image_seq,
+
+            "template_crop_info": template_crop_infos,
+            "search_crop_info": search_crop_infos,
+
+            "search_reference_bbox": search_reference_bbox_seq[-1],
+            "search_gt_bbox_xywh": search_gt_bbox_xywh_seq[-1],
+            "search_noise_applied": search_noise_applied_seq[-1],
+
+            "search_reference_bbox_seq": search_reference_bbox_seq,
+            "search_gt_bbox_xywh_seq": search_gt_bbox_xywh_seq,
+            "search_noise_applied_seq": search_noise_applied_seq,
         }
+
         return sample
 
 
@@ -540,8 +925,6 @@ def build_tracking_dataset(cfg, split: str = "train", transform=None, normalize:
 
 
 if __name__ == "__main__":
-    import sys
-
     ROOT = os.path.dirname(os.path.dirname(__file__))
     if ROOT not in sys.path:
         sys.path.append(ROOT)
@@ -557,15 +940,14 @@ if __name__ == "__main__":
     sample_plain = dataset_plain[0]
 
     print("Single sample (plain)")
-    print("  sequence_name      :", sample_plain["sequence_name"])
-    print("  template shape     :", sample_plain["template"].shape)
-    print("  search shape       :", sample_plain["search"].shape)
-    print("  template_bbox      :", sample_plain["template_bbox"])
-    print("  search_bbox        :", sample_plain["search_bbox"])
-    print("  template_bbox_xyxy :", sample_plain["template_bbox_xyxy"])
-    print("  search_bbox_xyxy   :", sample_plain["search_bbox_xyxy"])
-    print("  template_index     :", sample_plain["template_index"])
-    print("  search_index       :", sample_plain["search_index"])
+    print("  sequence_name             :", sample_plain["sequence_name"])
+    print("  template shape            :", sample_plain["template"].shape)
+    print("  search_seq shape          :", sample_plain["search_seq"].shape)
+    print("  search_template_seq shape :", sample_plain["search_template_seq"].shape)
+    print("  search_bbox_seq shape     :", sample_plain["search_bbox_seq"].shape)
+    print("  valid_seq shape           :", sample_plain["valid_seq"].shape)
+    print("  template_indices          :", sample_plain["template_indices"])
+    print("  search_indices            :", sample_plain["search_indices"])
 
     loader_plain = DataLoader(
         dataset_plain,
@@ -576,10 +958,11 @@ if __name__ == "__main__":
     batch_plain = next(iter(loader_plain))
 
     print("\nBatch (plain)")
-    print("  template shape :", batch_plain["template"].shape)
-    print("  search shape   :", batch_plain["search"].shape)
-    print("  search_bbox    :", batch_plain["search_bbox"].shape)
-    print("  template_bbox  :", batch_plain["template_bbox"].shape)
+    print("  template shape              :", batch_plain["template"].shape)
+    print("  search_seq shape            :", batch_plain["search_seq"].shape)
+    print("  search_template_seq shape   :", batch_plain["search_template_seq"].shape)
+    print("  search_bbox_seq shape       :", batch_plain["search_bbox_seq"].shape)
+    print("  valid_seq shape             :", batch_plain["valid_seq"].shape)
 
     print("\n=== Dataset test: train transform, normalize=False ===")
     train_tf = build_train_transforms(cfg)
@@ -592,11 +975,11 @@ if __name__ == "__main__":
     sample_tf = dataset_train_tf[0]
 
     print("Single sample (train_tf)")
-    print("  sequence_name  :", sample_tf["sequence_name"])
-    print("  template shape :", sample_tf["template"].shape)
-    print("  search shape   :", sample_tf["search"].shape)
-    print("  template min/max:", sample_tf["template"].min().item(), sample_tf["template"].max().item())
-    print("  search min/max  :", sample_tf["search"].min().item(), sample_tf["search"].max().item())
+    print("  sequence_name             :", sample_tf["sequence_name"])
+    print("  template shape            :", sample_tf["template"].shape)
+    print("  search_seq shape          :", sample_tf["search_seq"].shape)
+    print("  search_template_seq shape :", sample_tf["search_template_seq"].shape)
+    print("  search_noise_applied_seq  :", sample_tf["search_noise_applied_seq"].squeeze(-1))
 
     print("\n=== Dataset test: eval transform, normalize=False ===")
     eval_tf = build_eval_transforms(cfg)
@@ -609,8 +992,8 @@ if __name__ == "__main__":
     sample_eval = dataset_eval_tf[0]
 
     print("Single sample (eval_tf)")
-    print("  sequence_name  :", sample_eval["sequence_name"])
-    print("  template shape :", sample_eval["template"].shape)
-    print("  search shape   :", sample_eval["search"].shape)
-    print("  template min/max:", sample_eval["template"].min().item(), sample_eval["template"].max().item())
-    print("  search min/max  :", sample_eval["search"].min().item(), sample_eval["search"].max().item())
+    print("  sequence_name             :", sample_eval["sequence_name"])
+    print("  template shape            :", sample_eval["template"].shape)
+    print("  search_seq shape          :", sample_eval["search_seq"].shape)
+    print("  search_template_seq shape :", sample_eval["search_template_seq"].shape)
+    print("  search_noise_applied_seq  :", sample_eval["search_noise_applied_seq"].squeeze(-1))
