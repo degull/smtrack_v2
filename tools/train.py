@@ -7,13 +7,14 @@ import math
 import os
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
@@ -36,17 +37,13 @@ from utils.misc import (
 
 
 # =========================================================
-# Utils
+# Visualization / logging utils
 # =========================================================
 def denormalize_image_tensor(
     x: torch.Tensor,
     mean: Tuple[float, float, float],
     std: Tuple[float, float, float],
 ) -> torch.Tensor:
-    """
-    x: [3, H, W], normalized tensor
-    return: [3, H, W] in [0, 1]
-    """
     mean_t = torch.tensor(mean, dtype=x.dtype, device=x.device).view(3, 1, 1)
     std_t = torch.tensor(std, dtype=x.dtype, device=x.device).view(3, 1, 1)
     x = x * std_t + mean_t
@@ -55,19 +52,40 @@ def denormalize_image_tensor(
 
 def tensor_to_pil_image(x: torch.Tensor) -> Image.Image:
     """
-    x: [3, H, W] in [0, 1]
+    RGB-safe tensor -> PIL conversion for training previews.
+    Supports:
+      - [3, H, W]
+      - [1, H, W]
+      - [4, H, W]  -> drop alpha
     """
-    x = x.detach().cpu().clamp(0.0, 1.0)
-    x = (x * 255.0).byte()
+    x = x.detach().cpu().float().clamp(0.0, 1.0)
+
+    if x.ndim != 3:
+        raise ValueError(f"Expected image tensor with shape [C,H,W], got {list(x.shape)}")
+
+    c, h, w = x.shape
+
+    if c == 1:
+        x = x.repeat(3, 1, 1)
+    elif c >= 4:
+        x = x[:3]
+    elif c != 3:
+        raise ValueError(f"Unsupported channel count in tensor_to_pil_image: {c}")
+
+    x = (x * 255.0).round().byte()
     x = x.permute(1, 2, 0).numpy()
-    return Image.fromarray(x)
+
+    if x.ndim == 2:
+        x = np.stack([x, x, x], axis=-1)
+    elif x.ndim == 3 and x.shape[2] == 1:
+        x = np.repeat(x, 3, axis=2)
+    elif x.ndim == 3 and x.shape[2] >= 4:
+        x = x[:, :, :3]
+
+    return Image.fromarray(x, mode="RGB")
 
 
 def cxcywh_norm_to_xyxy_pixel(box: torch.Tensor, size: int) -> torch.Tensor:
-    """
-    box: [4] normalized cxcywh
-    return: [4] pixel xyxy
-    """
     box = box.unsqueeze(0)
     box_xyxy = box_cxcywh_to_xyxy(box) * size
     return box_xyxy.squeeze(0)
@@ -82,11 +100,8 @@ def draw_boxes_on_search_image(
     save_path: str,
     title_text: str = "",
 ) -> None:
-    """
-    Draw GT (green) and prediction (red) on search image.
-    """
     img = denormalize_image_tensor(search_tensor, mean, std)
-    img_pil = tensor_to_pil_image(img)
+    img_pil = tensor_to_pil_image(img).convert("RGB")
     draw = ImageDraw.Draw(img_pil)
 
     size = img_pil.size[0]
@@ -110,7 +125,6 @@ def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None
     ensure_dir(save_dir)
     epochs = list(range(1, len(history["train_loss"]) + 1))
 
-    # loss
     plt.figure(figsize=(8, 5))
     plt.plot(epochs, history["train_loss"], label="train_loss")
     plt.plot(epochs, history["val_loss"], label="val_loss")
@@ -123,7 +137,6 @@ def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None
     plt.savefig(os.path.join(save_dir, "loss_curve.png"))
     plt.close()
 
-    # IoU
     plt.figure(figsize=(8, 5))
     plt.plot(epochs, history["train_iou"], label="train_iou")
     plt.plot(epochs, history["val_iou"], label="val_iou")
@@ -136,20 +149,30 @@ def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None
     plt.savefig(os.path.join(save_dir, "iou_curve.png"))
     plt.close()
 
-    # score
     plt.figure(figsize=(8, 5))
     plt.plot(epochs, history["train_score"], label="train_score")
     plt.plot(epochs, history["val_score"], label="val_score")
     plt.xlabel("Epoch")
     plt.ylabel("Score")
-    plt.title("Training / Validation Quality Score")
+    plt.title("Training / Validation Score")
     plt.legend()
     plt.grid(True)
     plt.tight_layout()
     plt.savefig(os.path.join(save_dir, "score_curve.png"))
     plt.close()
 
-    # lr
+    plt.figure(figsize=(8, 5))
+    plt.plot(epochs, history["train_state_norm"], label="train_state_norm")
+    plt.plot(epochs, history["val_state_norm"], label="val_state_norm")
+    plt.xlabel("Epoch")
+    plt.ylabel("State Norm")
+    plt.title("Training / Validation State Norm")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, "state_norm_curve.png"))
+    plt.close()
+
     plt.figure(figsize=(8, 5))
     plt.plot(epochs, history["lr"], label="lr")
     plt.xlabel("Epoch")
@@ -167,11 +190,10 @@ def save_history_json(history: Dict[str, List[float]], save_path: str) -> None:
         json.dump(history, f, indent=2)
 
 
+# =========================================================
+# Metric utils
+# =========================================================
 def compute_batch_iou(pred_boxes: torch.Tensor, target_boxes: torch.Tensor) -> torch.Tensor:
-    """
-    pred_boxes / target_boxes: [B, 4] normalized cxcywh
-    return: [B]
-    """
     pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
     target_xyxy = box_cxcywh_to_xyxy(target_boxes)
     iou = matched_box_iou(pred_xyxy, target_xyxy)
@@ -183,18 +205,8 @@ def build_quality_targets(
     target_boxes: torch.Tensor,
     valid_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """
-    Quality-aware classification target.
-    Instead of supervising pred_scores with all-ones, use detached IoU.
-    This prevents score collapse to 1.0.
-
-    pred_boxes : [B,4]
-    target_boxes : [B,4]
-    valid_mask : [B,1] or [B]
-    return : [B,1] in [0,1]
-    """
     with torch.no_grad():
-        iou = compute_batch_iou(pred_boxes.detach(), target_boxes.detach())  # [B]
+        iou = compute_batch_iou(pred_boxes.detach(), target_boxes.detach())
         if valid_mask.ndim == 2:
             valid = valid_mask.float().view(-1)
         else:
@@ -203,15 +215,456 @@ def build_quality_targets(
     return quality
 
 
+# =========================================================
+# Config getters
+# =========================================================
 def get_num_workers(cfg) -> int:
     return int(getattr(cfg.train, "num_workers", 4))
 
 
-class WarmupCosineScheduler:
-    """
-    Per-epoch warmup + cosine decay.
-    """
+def get_temporal_unroll(cfg) -> int:
+    return int(getattr(cfg.train, "temporal_unroll", 3))
 
+
+def get_state_detach_interval(cfg) -> int:
+    return int(getattr(cfg.train, "state_detach_interval", 3))
+
+
+def get_use_template_update_training(cfg) -> bool:
+    return bool(getattr(cfg.train, "use_template_update_training", True))
+
+
+def get_train_template_update_interval(cfg) -> int:
+    return int(getattr(cfg.train, "train_template_update_interval", 1))
+
+
+def get_teacher_force_template(cfg) -> bool:
+    return bool(getattr(cfg.train, "teacher_force_template", True))
+
+
+def get_teacher_force_prob(cfg) -> float:
+    return float(getattr(cfg.train, "teacher_force_prob", 1.0))
+
+
+def get_keep_initial_template(cfg) -> bool:
+    return bool(getattr(cfg.train, "keep_initial_template", True))
+
+
+def get_num_templates(cfg) -> int:
+    return int(getattr(cfg.data, "num_templates", 1))
+
+
+# -------- state stability config --------
+def get_use_state_stability(cfg) -> bool:
+    return bool(getattr(cfg.train, "use_state_stability", True))
+
+
+def get_state_clip_value(cfg) -> float:
+    return float(getattr(cfg.train, "state_clip_value", 10.0))
+
+
+def get_state_norm_clip_value(cfg) -> float:
+    return float(getattr(cfg.train, "state_norm_clip_value", 200.0))
+
+
+def get_state_reset_threshold(cfg) -> float:
+    return float(getattr(cfg.train, "state_reset_threshold", 1000.0))
+
+
+def get_skip_nonfinite_outputs(cfg) -> bool:
+    return bool(getattr(cfg.train, "skip_nonfinite_outputs", True))
+
+
+def get_state_stability_eps(cfg) -> float:
+    return float(getattr(cfg.train, "state_stability_eps", 1e-6))
+
+
+def build_temporal_weights(seq_len: int, cfg, device: torch.device) -> torch.Tensor:
+    mode = str(getattr(cfg.train, "temporal_loss_type", "weighted")).lower()
+    raw = tuple(getattr(cfg.train, "temporal_loss_weights", (0.2, 0.3, 0.5)))
+
+    if mode == "mean":
+        w = torch.ones(seq_len, device=device, dtype=torch.float32)
+        return w / w.sum().clamp_min(1e-6)
+
+    if len(raw) == seq_len:
+        w = torch.tensor(raw, device=device, dtype=torch.float32)
+        return w / w.sum().clamp_min(1e-6)
+
+    w = torch.arange(1, seq_len + 1, device=device, dtype=torch.float32)
+    return w / w.sum().clamp_min(1e-6)
+
+
+# =========================================================
+# State handling
+# =========================================================
+def detach_state_list(h_prev_list):
+    if h_prev_list is None:
+        return None
+    if isinstance(h_prev_list, (list, tuple)):
+        detached = []
+        for x in h_prev_list:
+            if torch.is_tensor(x):
+                detached.append(x.detach())
+            else:
+                detached.append(x)
+        return detached
+    if torch.is_tensor(h_prev_list):
+        return h_prev_list.detach()
+    return h_prev_list
+
+
+def extract_state_list_from_outputs(outputs: Dict[str, torch.Tensor]):
+    possible_keys = [
+        "h_prev_list",
+        "h_next_list",
+        "state_list",
+        "states",
+        "hidden_states",
+        "memory",
+        "memories",
+    ]
+    for k in possible_keys:
+        if k in outputs:
+            return outputs[k]
+    return None
+
+
+def compute_state_norm(h_prev_list) -> float:
+    if h_prev_list is None:
+        return 0.0
+    vals = []
+    if isinstance(h_prev_list, (list, tuple)):
+        for x in h_prev_list:
+            if torch.is_tensor(x):
+                vals.append(x.detach().float().norm().item())
+    elif torch.is_tensor(h_prev_list):
+        vals.append(h_prev_list.detach().float().norm().item())
+    return float(sum(vals) / max(len(vals), 1)) if len(vals) > 0 else 0.0
+
+
+def is_state_list_finite(h_prev_list) -> bool:
+    if h_prev_list is None:
+        return True
+    if isinstance(h_prev_list, (list, tuple)):
+        for x in h_prev_list:
+            if torch.is_tensor(x) and not torch.isfinite(x).all():
+                return False
+        return True
+    if torch.is_tensor(h_prev_list):
+        return bool(torch.isfinite(h_prev_list).all())
+    return True
+
+
+def stabilize_state_tensor(
+    x: torch.Tensor,
+    clip_value: float,
+    norm_clip_value: float,
+    eps: float,
+) -> torch.Tensor:
+    x = torch.clamp(x, min=-clip_value, max=clip_value)
+
+    flat = x.flatten(start_dim=1)
+    norms = torch.norm(flat, dim=1, keepdim=True).clamp_min(eps)
+    scale = torch.clamp(norm_clip_value / norms, max=1.0)
+    flat = flat * scale
+    x = flat.view_as(x)
+    return x
+
+
+def stabilize_state_list(h_prev_list, cfg):
+    if h_prev_list is None:
+        return None
+
+    if not get_use_state_stability(cfg):
+        return h_prev_list
+
+    clip_value = get_state_clip_value(cfg)
+    norm_clip_value = get_state_norm_clip_value(cfg)
+    eps = get_state_stability_eps(cfg)
+
+    if isinstance(h_prev_list, (list, tuple)):
+        out = []
+        for x in h_prev_list:
+            if torch.is_tensor(x):
+                if not torch.isfinite(x).all():
+                    return None
+                out.append(stabilize_state_tensor(x, clip_value, norm_clip_value, eps))
+            else:
+                out.append(x)
+        return out
+
+    if torch.is_tensor(h_prev_list):
+        if not torch.isfinite(h_prev_list).all():
+            return None
+        return stabilize_state_tensor(h_prev_list, clip_value, norm_clip_value, eps)
+
+    return h_prev_list
+
+
+def maybe_reset_state_list(h_prev_list, cfg):
+    """
+    Reset state if norm is too large or contains non-finite values.
+    """
+    if h_prev_list is None:
+        return None
+
+    if not is_state_list_finite(h_prev_list):
+        return None
+
+    state_norm = compute_state_norm(h_prev_list)
+    if state_norm > get_state_reset_threshold(cfg):
+        return None
+    return h_prev_list
+
+
+# =========================================================
+# Batch parsing
+# =========================================================
+def temporal_batch_from_pair_batch(batch: Dict[str, torch.Tensor]):
+    template = batch["template"]
+    search = batch["search"]
+    target_boxes = batch["search_bbox"].float()
+    valid_mask = batch["valid"].float()
+
+    search_seq = search.unsqueeze(1)
+    target_seq = target_boxes.unsqueeze(1)
+    valid_seq = valid_mask.unsqueeze(1)
+
+    if "search_template_seq" in batch:
+        search_template_seq = batch["search_template_seq"][:, :1]
+    else:
+        search_template_seq = None
+
+    return template, search_seq, target_seq, valid_seq, search_template_seq
+
+
+def parse_temporal_batch(batch: Dict[str, torch.Tensor], cfg):
+    if "search_seq" in batch and "search_bbox_seq" in batch:
+        template = batch["template"]
+        search_seq = batch["search_seq"]
+        target_seq = batch["search_bbox_seq"].float()
+
+        if "valid_seq" in batch:
+            valid_seq = batch["valid_seq"].float()
+        else:
+            valid_seq = torch.ones(
+                target_seq.shape[0],
+                target_seq.shape[1],
+                1,
+                dtype=target_seq.dtype,
+                device=target_seq.device,
+            )
+
+        search_template_seq = batch.get("search_template_seq", None)
+        return template, search_seq, target_seq, valid_seq, search_template_seq
+
+    return temporal_batch_from_pair_batch(batch)
+
+
+# =========================================================
+# Template memory
+# =========================================================
+def template_tensor_to_memory_list(template: torch.Tensor) -> List[torch.Tensor]:
+    """
+    template:
+      [B,C,H,W] or [B,T,C,H,W]
+    return:
+      list of [B,C,H,W]
+    """
+    if template.dim() == 4:
+        return [template]
+    if template.dim() == 5:
+        return [template[:, i] for i in range(template.shape[1])]
+    raise ValueError(f"template must be 4D or 5D, got {list(template.shape)}")
+
+
+def template_memory_to_input(template_memory: List[torch.Tensor]) -> torch.Tensor:
+    if len(template_memory) == 1:
+        return template_memory[0]
+    return torch.stack(template_memory, dim=1)
+
+
+def update_template_memory(
+    template_memory: List[torch.Tensor],
+    new_template: torch.Tensor,
+    max_templates: int,
+    keep_initial_template: bool,
+) -> List[torch.Tensor]:
+    if max_templates <= 1:
+        return [new_template]
+
+    if keep_initial_template and len(template_memory) > 0:
+        initial_template = template_memory[0]
+        dynamic_templates = template_memory[1:] + [new_template]
+        dynamic_templates = dynamic_templates[-(max_templates - 1):]
+        return [initial_template] + dynamic_templates
+
+    updated = template_memory + [new_template]
+    return updated[-max_templates:]
+
+
+# =========================================================
+# Temporal forward
+# =========================================================
+def run_temporal_forward(
+    model,
+    criterion,
+    template: torch.Tensor,
+    search_seq: torch.Tensor,
+    target_seq: torch.Tensor,
+    valid_seq: torch.Tensor,
+    search_template_seq: Optional[torch.Tensor],
+    cfg,
+    is_train: bool,
+):
+    """
+    Temporal forward with:
+      - weighted sequence loss
+      - state propagation
+      - template-update training
+      - state stabilization / reset
+      - non-finite output guard
+    """
+    _, T, _, _, _ = search_seq.shape
+    h_prev_list = None
+
+    max_templates = get_num_templates(cfg)
+    template_memory = template_tensor_to_memory_list(template)
+
+    seq_weights = build_temporal_weights(T, cfg, device=search_seq.device)
+
+    step_losses = []
+    step_cls = []
+    step_l1 = []
+    step_giou = []
+    step_ious = []
+    step_scores = []
+    step_score_targets = []
+
+    final_outputs = None
+    final_target_boxes = None
+
+    state_detach_interval = max(1, get_state_detach_interval(cfg))
+    use_template_update_training = get_use_template_update_training(cfg)
+    train_template_update_interval = max(1, get_train_template_update_interval(cfg))
+    teacher_force_template = get_teacher_force_template(cfg)
+    teacher_force_prob = get_teacher_force_prob(cfg)
+    keep_initial_template = get_keep_initial_template(cfg)
+
+    for t in range(T):
+        h_prev_list = maybe_reset_state_list(h_prev_list, cfg)
+        h_prev_list = stabilize_state_list(h_prev_list, cfg)
+
+        search_t = search_seq[:, t]
+        target_boxes_t = target_seq[:, t]
+        valid_mask_t = valid_seq[:, t]
+
+        template_input_t = template_memory_to_input(template_memory)
+
+        outputs = model(
+            template=template_input_t,
+            search=search_t,
+            h_prev_list=h_prev_list,
+            return_aux=False,
+        )
+
+        pred_boxes_t = outputs["pred_boxes"]
+        pred_scores_t = outputs["pred_scores"]
+
+        if get_skip_nonfinite_outputs(cfg):
+            if (not torch.isfinite(pred_boxes_t).all()) or (not torch.isfinite(pred_scores_t).all()):
+                return None, None, None, None, {
+                    "skip_batch": True,
+                    "skip_reason": "nonfinite_model_outputs",
+                }
+
+        target_scores_t = build_quality_targets(
+            pred_boxes=pred_boxes_t,
+            target_boxes=target_boxes_t,
+            valid_mask=valid_mask_t,
+        )
+
+        loss_t, loss_dict_t = criterion(
+            pred_boxes=pred_boxes_t,
+            pred_scores=pred_scores_t,
+            target_boxes=target_boxes_t,
+            target_scores=target_scores_t,
+            return_aux=True,
+        )
+
+        if not torch.isfinite(loss_t):
+            return None, None, None, None, {
+                "skip_batch": True,
+                "skip_reason": "nonfinite_loss",
+            }
+
+        step_losses.append(loss_t)
+        step_cls.append(loss_dict_t["loss_cls"])
+        step_l1.append(loss_dict_t["loss_l1"])
+        step_giou.append(loss_dict_t["loss_giou"])
+
+        with torch.no_grad():
+            step_ious.append(compute_batch_iou(pred_boxes_t.detach(), target_boxes_t.detach()).mean())
+            step_scores.append(pred_scores_t.detach().sigmoid().mean())
+            step_score_targets.append(target_scores_t.detach().mean())
+
+        next_state = extract_state_list_from_outputs(outputs)
+        next_state = stabilize_state_list(next_state, cfg)
+        next_state = maybe_reset_state_list(next_state, cfg)
+        h_prev_list = next_state
+
+        if h_prev_list is not None and ((t + 1) % state_detach_interval == 0):
+            h_prev_list = detach_state_list(h_prev_list)
+
+        if (
+            is_train
+            and use_template_update_training
+            and search_template_seq is not None
+            and ((t + 1) % train_template_update_interval == 0)
+        ):
+            use_gt_template_update = (
+                teacher_force_template
+                and (torch.rand(1, device=search_seq.device).item() < teacher_force_prob)
+            )
+
+            if use_gt_template_update:
+                new_template = search_template_seq[:, t]
+                template_memory = update_template_memory(
+                    template_memory=template_memory,
+                    new_template=new_template,
+                    max_templates=max_templates,
+                    keep_initial_template=keep_initial_template,
+                )
+
+        final_outputs = outputs
+        final_target_boxes = target_boxes_t
+
+    weighted_loss = torch.stack(step_losses) * seq_weights
+    total_loss = weighted_loss.sum()
+
+    agg_loss_dict = {
+        "loss_cls": (torch.stack(step_cls) * seq_weights).sum(),
+        "loss_l1": (torch.stack(step_l1) * seq_weights).sum(),
+        "loss_giou": (torch.stack(step_giou) * seq_weights).sum(),
+    }
+
+    stats = {
+        "iou": float((torch.stack(step_ious) * seq_weights).sum().item()),
+        "score": float((torch.stack(step_scores) * seq_weights).sum().item()),
+        "score_tgt": float((torch.stack(step_score_targets) * seq_weights).sum().item()),
+        "seq_len": T,
+        "state_norm": compute_state_norm(h_prev_list),
+        "skip_batch": False,
+    }
+
+    return total_loss, agg_loss_dict, final_outputs, final_target_boxes, stats
+
+
+# =========================================================
+# Scheduler / checkpoint
+# =========================================================
+class WarmupCosineScheduler:
     def __init__(self, optimizer, base_lr, min_lr, total_epochs, warmup_epochs=5):
         self.optimizer = optimizer
         self.base_lr = float(base_lr)
@@ -280,7 +733,7 @@ def save_checkpoint(
 
 
 # =========================================================
-# Train / Val
+# Train / val epoch
 # =========================================================
 def train_one_epoch(
     model,
@@ -304,50 +757,45 @@ def train_one_epoch(
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
+    seq_len_meter = AverageMeter("seq_len")
+    state_norm_meter = AverageMeter("state_norm")
 
     num_batches = len(loader)
+    skipped_batches = 0
 
     for batch_idx, batch in enumerate(loader, start=1):
         batch = to_device(batch, device)
 
-        template = batch["template"]
-        search = batch["search"]
-        target_boxes = batch["search_bbox"].float()
-        valid_mask = batch["valid"].float()
+        template, search_seq, target_seq, valid_seq, search_template_seq = parse_temporal_batch(batch, cfg)
 
         optimizer.zero_grad(set_to_none=True)
 
         with torch.cuda.amp.autocast(enabled=(cfg.train.amp and device.type == "cuda")):
-            outputs = model(
+            loss, loss_dict, final_outputs, final_target_boxes, stats = run_temporal_forward(
+                model=model,
+                criterion=criterion,
                 template=template,
-                search=search,
-                h_prev_list=None,
-                return_aux=False,
+                search_seq=search_seq,
+                target_seq=target_seq,
+                valid_seq=valid_seq,
+                search_template_seq=search_template_seq,
+                cfg=cfg,
+                is_train=True,
             )
 
-            pred_boxes = outputs["pred_boxes"]
-            pred_scores = outputs["pred_scores"]
-
-            # 핵심 수정:
-            # all-ones target 대신 detached IoU 기반 quality target 사용
-            target_scores = build_quality_targets(
-                pred_boxes=pred_boxes,
-                target_boxes=target_boxes,
-                valid_mask=valid_mask,
-            )
-
-            loss, loss_dict = criterion(
-                pred_boxes=pred_boxes,
-                pred_scores=pred_scores,
-                target_boxes=target_boxes,
-                target_scores=target_scores,
-                return_aux=True,
-            )
-
-        if not torch.isfinite(loss):
+        if stats is not None and stats.get("skip_batch", False):
+            skipped_batches += 1
             print(
-                f"[Warning] Non-finite loss detected at epoch={epoch}, batch={batch_idx}. "
-                f"Skipping this batch."
+                f"[Warning] Skip batch at epoch={epoch}, batch={batch_idx}, "
+                f"reason={stats.get('skip_reason', 'unknown')}"
+            )
+            optimizer.zero_grad(set_to_none=True)
+            continue
+
+        if loss is None or (not torch.isfinite(loss)):
+            skipped_batches += 1
+            print(
+                f"[Warning] Non-finite loss detected at epoch={epoch}, batch={batch_idx}. Skipping."
             )
             optimizer.zero_grad(set_to_none=True)
             continue
@@ -365,19 +813,19 @@ def train_one_epoch(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.clip_grad)
             optimizer.step()
 
-        with torch.no_grad():
-            iou = compute_batch_iou(pred_boxes.detach(), target_boxes.detach()).mean().item()
-            score_mean = pred_scores.detach().sigmoid().mean().item()
-            score_target_mean = target_scores.detach().mean().item()
+        pred_boxes = final_outputs["pred_boxes"]
+        pred_scores = final_outputs["pred_scores"]
 
-        bs = template.shape[0]
+        bs = search_seq.shape[0]
         loss_meter.update(loss.item(), bs)
         cls_meter.update(loss_dict["loss_cls"].item(), bs)
         l1_meter.update(loss_dict["loss_l1"].item(), bs)
         giou_meter.update(loss_dict["loss_giou"].item(), bs)
-        iou_meter.update(iou, bs)
-        score_meter.update(score_mean, bs)
-        score_target_meter.update(score_target_mean, bs)
+        iou_meter.update(stats["iou"], bs)
+        score_meter.update(stats["score"], bs)
+        score_target_meter.update(stats["score_tgt"], bs)
+        seq_len_meter.update(stats["seq_len"], bs)
+        state_norm_meter.update(stats["state_norm"], bs)
 
         epoch_eta = compute_eta(epoch_start_time, batch_idx, num_batches)
         lr_now = optimizer.param_groups[0]["lr"]
@@ -392,6 +840,9 @@ def train_one_epoch(
             f"IoU {iou_meter.avg:.4f} | "
             f"Score {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
+            f"SeqLen {seq_len_meter.avg:.2f} | "
+            f"StateNorm {state_norm_meter.avg:.4f} | "
+            f"Skipped {skipped_batches} | "
             f"LR {lr_now:.6e} | "
             f"ETA {epoch_eta}"
         )
@@ -401,11 +852,12 @@ def train_one_epoch(
             save_path = os.path.join(preview_dir, f"train_epoch_{epoch:03d}.jpg")
             title = (
                 f"Train E{epoch:03d} "
-                f"IoU={iou:.3f} PredScore={score_mean:.3f} TgtScore={score_target_mean:.3f}"
+                f"IoU={stats['iou']:.3f} PredScore={pred_scores.detach().sigmoid().mean().item():.3f}"
             )
+            last_search = search_seq[:, -1]
             draw_boxes_on_search_image(
-                search_tensor=search[0].detach().cpu(),
-                gt_box_norm=target_boxes[0].detach().cpu(),
+                search_tensor=last_search[0].detach().cpu(),
+                gt_box_norm=final_target_boxes[0].detach().cpu(),
                 pred_box_norm=pred_boxes[0].detach().cpu(),
                 mean=cfg.data.mean,
                 std=cfg.data.std,
@@ -420,6 +872,9 @@ def train_one_epoch(
         "giou": giou_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
+        "seq_len": seq_len_meter.avg,
+        "state_norm": state_norm_meter.avg,
+        "skipped_batches": skipped_batches,
     }
 
 
@@ -443,54 +898,56 @@ def validate_one_epoch(
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
+    seq_len_meter = AverageMeter("seq_len")
+    state_norm_meter = AverageMeter("state_norm")
 
     num_batches = len(loader)
     start_time = time.time()
+    skipped_batches = 0
 
     for batch_idx, batch in enumerate(loader, start=1):
         batch = to_device(batch, device)
 
-        template = batch["template"]
-        search = batch["search"]
-        target_boxes = batch["search_bbox"].float()
-        valid_mask = batch["valid"].float()
+        template, search_seq, target_seq, valid_seq, search_template_seq = parse_temporal_batch(batch, cfg)
 
-        outputs = model(
+        loss, loss_dict, final_outputs, final_target_boxes, stats = run_temporal_forward(
+            model=model,
+            criterion=criterion,
             template=template,
-            search=search,
-            h_prev_list=None,
-            return_aux=False,
+            search_seq=search_seq,
+            target_seq=target_seq,
+            valid_seq=valid_seq,
+            search_template_seq=search_template_seq,
+            cfg=cfg,
+            is_train=False,
         )
 
-        pred_boxes = outputs["pred_boxes"]
-        pred_scores = outputs["pred_scores"]
+        if stats is not None and stats.get("skip_batch", False):
+            skipped_batches += 1
+            print(
+                f"[Warning] Skip val batch at epoch={epoch}, batch={batch_idx}, "
+                f"reason={stats.get('skip_reason', 'unknown')}"
+            )
+            continue
 
-        target_scores = build_quality_targets(
-            pred_boxes=pred_boxes,
-            target_boxes=target_boxes,
-            valid_mask=valid_mask,
-        )
+        if loss is None or (not torch.isfinite(loss)):
+            skipped_batches += 1
+            print(f"[Warning] Non-finite val loss at epoch={epoch}, batch={batch_idx}. Skipping.")
+            continue
 
-        loss, loss_dict = criterion(
-            pred_boxes=pred_boxes,
-            pred_scores=pred_scores,
-            target_boxes=target_boxes,
-            target_scores=target_scores,
-            return_aux=True,
-        )
+        pred_boxes = final_outputs["pred_boxes"]
+        pred_scores = final_outputs["pred_scores"]
 
-        iou = compute_batch_iou(pred_boxes, target_boxes).mean().item()
-        score_mean = pred_scores.sigmoid().mean().item()
-        score_target_mean = target_scores.mean().item()
-
-        bs = template.shape[0]
+        bs = search_seq.shape[0]
         loss_meter.update(loss.item(), bs)
         cls_meter.update(loss_dict["loss_cls"].item(), bs)
         l1_meter.update(loss_dict["loss_l1"].item(), bs)
         giou_meter.update(loss_dict["loss_giou"].item(), bs)
-        iou_meter.update(iou, bs)
-        score_meter.update(score_mean, bs)
-        score_target_meter.update(score_target_mean, bs)
+        iou_meter.update(stats["iou"], bs)
+        score_meter.update(stats["score"], bs)
+        score_target_meter.update(stats["score_tgt"], bs)
+        seq_len_meter.update(stats["seq_len"], bs)
+        state_norm_meter.update(stats["state_norm"], bs)
 
         eta = compute_eta(start_time, batch_idx, num_batches)
 
@@ -504,6 +961,9 @@ def validate_one_epoch(
             f"IoU {iou_meter.avg:.4f} | "
             f"Score {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
+            f"SeqLen {seq_len_meter.avg:.2f} | "
+            f"StateNorm {state_norm_meter.avg:.4f} | "
+            f"Skipped {skipped_batches} | "
             f"ETA {eta}"
         )
 
@@ -512,11 +972,12 @@ def validate_one_epoch(
             save_path = os.path.join(preview_dir, f"val_epoch_{epoch:03d}.jpg")
             title = (
                 f"Val E{epoch:03d} "
-                f"IoU={iou:.3f} PredScore={score_mean:.3f} TgtScore={score_target_mean:.3f}"
+                f"IoU={stats['iou']:.3f} PredScore={pred_scores.detach().sigmoid().mean().item():.3f}"
             )
+            last_search = search_seq[:, -1]
             draw_boxes_on_search_image(
-                search_tensor=search[0].detach().cpu(),
-                gt_box_norm=target_boxes[0].detach().cpu(),
+                search_tensor=last_search[0].detach().cpu(),
+                gt_box_norm=final_target_boxes[0].detach().cpu(),
                 pred_box_norm=pred_boxes[0].detach().cpu(),
                 mean=cfg.data.mean,
                 std=cfg.data.std,
@@ -531,6 +992,9 @@ def validate_one_epoch(
         "giou": giou_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
+        "seq_len": seq_len_meter.avg,
+        "state_norm": state_norm_meter.avg,
+        "skipped_batches": skipped_batches,
     }
 
 
@@ -554,9 +1018,6 @@ def main():
     ensure_dir(vis_dir)
     ensure_dir(curve_dir)
 
-    # --------------------------------------------------
-    # Datasets / Loaders
-    # --------------------------------------------------
     train_tf = build_train_transforms(cfg)
     val_tf = build_eval_transforms(cfg)
 
@@ -581,7 +1042,7 @@ def main():
     train_loader_kwargs = dict(
         dataset=train_dataset,
         batch_size=cfg.train.batch_size,
-        shuffle=True,   # 중요: 반드시 True
+        shuffle=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
         drop_last=True,
@@ -605,9 +1066,6 @@ def main():
     train_loader = DataLoader(**train_loader_kwargs)
     val_loader = DataLoader(**val_loader_kwargs)
 
-    # --------------------------------------------------
-    # Model / Criterion / Optimizer / Scheduler
-    # --------------------------------------------------
     model = build_smtrack_sair_from_config(cfg).to(device)
     criterion = build_tracking_loss_from_config(cfg).to(device)
 
@@ -635,10 +1093,17 @@ def main():
     print(f"[Batch Size] {cfg.train.batch_size}")
     print(f"[Num Workers] {num_workers}")
     print(f"[Warmup Epochs] {warmup_epochs}")
+    print(f"[Temporal Unroll cfg] {get_temporal_unroll(cfg)}")
+    print(f"[State Detach Interval] {get_state_detach_interval(cfg)}")
+    print(f"[Use Template Update Training] {get_use_template_update_training(cfg)}")
+    print(f"[Train Template Update Interval] {get_train_template_update_interval(cfg)}")
+    print(f"[Temporal Loss Type] {cfg.train.temporal_loss_type}")
+    print(f"[Temporal Loss Weights] {cfg.train.temporal_loss_weights}")
+    print(f"[Use State Stability] {get_use_state_stability(cfg)}")
+    print(f"[State Clip Value] {get_state_clip_value(cfg)}")
+    print(f"[State Norm Clip Value] {get_state_norm_clip_value(cfg)}")
+    print(f"[State Reset Threshold] {get_state_reset_threshold(cfg)}")
 
-    # --------------------------------------------------
-    # History
-    # --------------------------------------------------
     history = {
         "train_loss": [],
         "train_cls": [],
@@ -646,21 +1111,22 @@ def main():
         "train_giou": [],
         "train_iou": [],
         "train_score": [],
+        "train_seq_len": [],
+        "train_state_norm": [],
         "val_loss": [],
         "val_cls": [],
         "val_l1": [],
         "val_giou": [],
         "val_iou": [],
         "val_score": [],
+        "val_seq_len": [],
+        "val_state_norm": [],
         "lr": [],
     }
 
     best_val_iou = -1.0
     global_start_time = time.time()
 
-    # --------------------------------------------------
-    # Training loop
-    # --------------------------------------------------
     for epoch in range(1, cfg.train.epochs + 1):
         print("\n" + "=" * 120)
         print(f"[Epoch {epoch:03d}/{cfg.train.epochs:03d}] START")
@@ -705,6 +1171,8 @@ def main():
         history["train_giou"].append(train_stats["giou"])
         history["train_iou"].append(train_stats["iou"])
         history["train_score"].append(train_stats["score"])
+        history["train_seq_len"].append(train_stats["seq_len"])
+        history["train_state_norm"].append(train_stats["state_norm"])
 
         history["val_loss"].append(val_stats["loss"])
         history["val_cls"].append(val_stats["cls"])
@@ -712,6 +1180,8 @@ def main():
         history["val_giou"].append(val_stats["giou"])
         history["val_iou"].append(val_stats["iou"])
         history["val_score"].append(val_stats["score"])
+        history["val_seq_len"].append(val_stats["seq_len"])
+        history["val_state_norm"].append(val_stats["state_norm"])
 
         history["lr"].append(float(optimizer.param_groups[0]["lr"]))
 
@@ -731,7 +1201,10 @@ def main():
             f"L1 {train_stats['l1']:.4f} | "
             f"GIoU {train_stats['giou']:.4f} | "
             f"IoU {train_stats['iou']:.4f} | "
-            f"Score {train_stats['score']:.4f}"
+            f"Score {train_stats['score']:.4f} | "
+            f"SeqLen {train_stats['seq_len']:.2f} | "
+            f"StateNorm {train_stats['state_norm']:.4f} | "
+            f"Skipped {train_stats['skipped_batches']}"
         )
         print(
             f"[Valid] Loss {val_stats['loss']:.4f} | "
@@ -739,12 +1212,14 @@ def main():
             f"L1 {val_stats['l1']:.4f} | "
             f"GIoU {val_stats['giou']:.4f} | "
             f"IoU {val_stats['iou']:.4f} | "
-            f"Score {val_stats['score']:.4f}"
+            f"Score {val_stats['score']:.4f} | "
+            f"SeqLen {val_stats['seq_len']:.2f} | "
+            f"StateNorm {val_stats['state_norm']:.4f} | "
+            f"Skipped {val_stats['skipped_batches']}"
         )
         print(f"[LR] {optimizer.param_groups[0]['lr']:.6e}")
         print("-" * 120)
 
-        # latest
         latest_path = os.path.join(ckpt_dir, "latest.pth")
         save_checkpoint(
             model=model,
@@ -756,7 +1231,6 @@ def main():
             save_path=latest_path,
         )
 
-        # epoch checkpoint
         epoch_path = os.path.join(
             ckpt_dir,
             f"epoch_{epoch:03d}_valIoU_{val_stats['iou']:.4f}_valLoss_{val_stats['loss']:.4f}.pth",
@@ -771,7 +1245,6 @@ def main():
             save_path=epoch_path,
         )
 
-        # best
         if val_stats["iou"] > best_val_iou:
             best_val_iou = val_stats["iou"]
             best_path = os.path.join(ckpt_dir, "best.pth")

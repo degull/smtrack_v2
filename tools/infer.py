@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import sys
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict, Any
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
-from typing import Dict, Any
+
 from configs.default import get_config
 from datasets.transforms import build_eval_transforms
 from models.smtrack_sair import build_smtrack_sair_from_config
@@ -28,9 +28,21 @@ IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 
 
 # =========================================================
+# RGB-safe image utils
+# =========================================================
+def ensure_pil_rgb(img: Image.Image) -> Image.Image:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def open_image_rgb(path: str) -> Image.Image:
+    return Image.open(path).convert("RGB")
+
+
+# =========================================================
 # IO utils
 # =========================================================
-
 def list_image_files(seq_dir: str) -> List[str]:
     files = []
     for name in sorted(os.listdir(seq_dir)):
@@ -55,12 +67,15 @@ def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
                 continue
             x, y, w, h = map(float, parts[:4])
             boxes.append([x, y, w, h])
+
     if len(boxes) == 0:
         return None
+
     return np.array(boxes, dtype=np.float32)
 
 
 def pil_to_cv2(img: Image.Image) -> np.ndarray:
+    img = ensure_pil_rgb(img)
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
 
@@ -90,17 +105,18 @@ def save_video_from_frames(frame_paths: List[str], save_path: str, fps: int = 15
 # =========================================================
 # Box / crop utils
 # =========================================================
-
 def clip_box_xyxy_np(box: np.ndarray, w: int, h: int) -> np.ndarray:
     x1, y1, x2, y2 = box.astype(np.float32)
     x1 = np.clip(x1, 0, w - 1)
     y1 = np.clip(y1, 0, h - 1)
     x2 = np.clip(x2, 0, w - 1)
     y2 = np.clip(y2, 0, h - 1)
+
     if x2 < x1:
         x1, x2 = x2, x1
     if y2 < y1:
         y1, y2 = y2, y1
+
     return np.array([x1, y1, x2, y2], dtype=np.float32)
 
 
@@ -127,7 +143,10 @@ def sample_target(
 ) -> Tuple[Image.Image, Dict[str, float]]:
     """
     Same crop logic as dataset, but returns only crop + crop info.
+    RGB-safe version.
     """
+    image = ensure_pil_rgb(image)
+
     img_w, img_h = image.size
     x, y, w, h = bbox_xywh.astype(np.float32)
 
@@ -148,15 +167,25 @@ def sample_target(
     bottom_pad = int(max(0.0, y2 - img_h))
 
     if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
-        img_np = np.array(image)
+        img_np = np.array(image, dtype=np.uint8)
+
+        # safety: guarantee HWC 3-channel
+        if img_np.ndim == 2:
+            img_np = np.stack([img_np, img_np, img_np], axis=-1)
+        elif img_np.ndim == 3 and img_np.shape[2] == 4:
+            img_np = img_np[:, :, :3]
+        elif img_np.ndim == 3 and img_np.shape[2] == 1:
+            img_np = np.repeat(img_np, 3, axis=2)
+
         avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
+
         padded = np.zeros(
             (img_h + top_pad + bottom_pad, img_w + left_pad + right_pad, 3),
             dtype=np.uint8,
         )
         padded[:] = avg_chans
         padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
-        image_pad = Image.fromarray(padded)
+        image_pad = Image.fromarray(padded, mode="RGB")
     else:
         image_pad = image
 
@@ -173,6 +202,7 @@ def sample_target(
             int(round(y2_pad)),
         )
     )
+    crop = ensure_pil_rgb(crop)
     crop = crop.resize((output_size, output_size), Image.BILINEAR)
 
     crop_info = {
@@ -199,7 +229,7 @@ def map_pred_box_to_original(
     """
     Map predicted normalized cxcywh in crop space back to original image xywh.
     """
-    pred_crop_xyxy = cxcywh_norm_to_xyxy_pixel(pred_box_norm_cxcywh, crop_size_out)  # crop pixel xyxy
+    pred_crop_xyxy = cxcywh_norm_to_xyxy_pixel(pred_box_norm_cxcywh, crop_size_out)
 
     crop_x1 = crop_info["crop_x1"]
     crop_y1 = crop_info["crop_y1"]
@@ -219,14 +249,17 @@ def map_pred_box_to_original(
     x2 = crop_x1 + pred_crop_xyxy[2] * scale_x
     y2 = crop_y1 + pred_crop_xyxy[3] * scale_y
 
-    box_xyxy = clip_box_xyxy_np(np.array([x1, y1, x2, y2], dtype=np.float32), orig_w, orig_h)
+    box_xyxy = clip_box_xyxy_np(
+        np.array([x1, y1, x2, y2], dtype=np.float32),
+        orig_w,
+        orig_h,
+    )
     return xyxy_to_xywh_np(box_xyxy)
 
 
 # =========================================================
 # Visualization
 # =========================================================
-
 def draw_frame_result(
     image: Image.Image,
     pred_box_xywh: np.ndarray,
@@ -235,6 +268,7 @@ def draw_frame_result(
     score: float,
     save_path: str,
 ) -> None:
+    image = ensure_pil_rgb(image)
     draw = ImageDraw.Draw(image)
 
     pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
@@ -261,7 +295,6 @@ def draw_frame_result(
 # =========================================================
 # Inference
 # =========================================================
-
 @torch.no_grad()
 def run_sequence_inference(
     model,
@@ -301,7 +334,7 @@ def run_sequence_inference(
     model.eval()
 
     # initialization from first frame GT
-    first_img = Image.open(image_paths[0]).convert("RGB")
+    first_img = open_image_rgb(image_paths[0])
     init_box_xywh = gt_boxes[0].copy()
 
     template_crop, _ = sample_target(
@@ -312,7 +345,7 @@ def run_sequence_inference(
     )
 
     h_prev_list = None
-    current_template_crop = template_crop
+    current_template_crop = ensure_pil_rgb(template_crop)
     current_box_xywh = init_box_xywh.copy()
 
     pred_boxes_all = [current_box_xywh.copy()]
@@ -333,7 +366,7 @@ def run_sequence_inference(
 
     # subsequent frames
     for idx in range(1, len(image_paths)):
-        img = Image.open(image_paths[idx]).convert("RGB")
+        img = open_image_rgb(image_paths[idx])
 
         search_crop, crop_info = sample_target(
             img,
@@ -341,6 +374,9 @@ def run_sequence_inference(
             search_area_factor=cfg.data.search_factor,
             output_size=cfg.model.search_size,
         )
+
+        current_template_crop = ensure_pil_rgb(current_template_crop)
+        search_crop = ensure_pil_rgb(search_crop)
 
         template_t, search_t = eval_tf(current_template_crop, search_crop)
         template_t = template_t.unsqueeze(0).to(device)
@@ -353,7 +389,7 @@ def run_sequence_inference(
             return_aux=False,
         )
 
-        pred_box_norm = outputs["pred_boxes"][0]      # [4]
+        pred_box_norm = outputs["pred_boxes"][0]
         pred_score = outputs["pred_scores"][0].sigmoid().item()
         h_prev_list = outputs["h_next_list"]
 
@@ -374,6 +410,7 @@ def run_sequence_inference(
                 search_area_factor=cfg.data.template_factor,
                 output_size=cfg.model.template_size,
             )
+            current_template_crop = ensure_pil_rgb(current_template_crop)
 
         current_box_xywh = pred_box_xywh.copy()
 
@@ -442,7 +479,6 @@ def run_sequence_inference(
 # =========================================================
 # Args / Main
 # =========================================================
-
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -514,3 +550,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+"""
+python e:/SMTrack_v2/tools/infer.py --sequence_dir E:/SMTrack_v2/data/GOT10K/test/GOT-10k_Test_000001
+"""

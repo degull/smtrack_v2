@@ -1,7 +1,7 @@
 # configs/default.py
 
 from dataclasses import dataclass, asdict, field
-from typing import Dict, Any, Tuple
+from typing import Any, Dict, Tuple
 
 
 @dataclass
@@ -63,6 +63,11 @@ class ModelConfig:
     bbox_head_layers: int = 3
 
     # --------------------------------------------------
+    # Multi-template
+    # --------------------------------------------------
+    template_fusion: str = "mean"   # mean | first | last
+
+    # --------------------------------------------------
     # Misc
     # --------------------------------------------------
     norm_layer: str = "layernorm"
@@ -96,6 +101,29 @@ class TrainConfig:
     amp: bool = True
     clip_grad: float = 1.0
     seed: int = 42
+    prefetch_factor: int = 2
+
+    # --------------------------------------------------
+    # Temporal training
+    # --------------------------------------------------
+    temporal_unroll: int = 3
+    state_detach_interval: int = 3
+
+    # --------------------------------------------------
+    # Sequence loss weighting
+    # --------------------------------------------------
+    temporal_loss_type: str = "weighted"  # mean | weighted
+    temporal_loss_weights: Tuple[float, ...] = (0.2, 0.3, 0.5)
+
+    # --------------------------------------------------
+    # Template update training
+    # 초반 수렴 안정화를 위해 update 강도를 완화
+    # --------------------------------------------------
+    use_template_update_training: bool = True
+    train_template_update_interval: int = 2
+    teacher_force_template: bool = True
+    teacher_force_prob: float = 0.5
+    keep_initial_template: bool = True
 
     # --------------------------------------------------
     # Loss weights
@@ -131,20 +159,43 @@ class DataConfig:
     std: Tuple[float, float, float] = (0.229, 0.224, 0.225)
 
     # --------------------------------------------------
-    # Sampling
+    # Sequence sampling
     # --------------------------------------------------
-    num_template: int = 1
+    num_templates: int = 4
+    sequence_length: int = 3
+    return_sequence: bool = True
+
+    # --------------------------------------------------
+    # Frame sampling
+    # --------------------------------------------------
     max_frame_gap: int = 50
     min_frame_gap: int = 1
     samples_per_epoch: int = 20000
 
     # --------------------------------------------------
-    # Crop / Jitter
+    # Crop factors
     # --------------------------------------------------
-    center_jitter: float = 2.0
-    scale_jitter: float = 0.25
     template_factor: float = 2.0
     search_factor: float = 4.0
+
+    # --------------------------------------------------
+    # Drift-aware search noise
+    # 초반 학습 안정화를 위해 noise 강도 완화
+    # --------------------------------------------------
+    enable_search_noise: bool = True
+    search_noise_prob: float = 0.3
+    center_jitter_factor: float = 0.15
+    scale_jitter_factor: float = 0.08
+    aspect_jitter_factor: float = 0.05
+    box_perturb_factor: float = 0.05
+    min_box_size: float = 2.0
+
+    # --------------------------------------------------
+    # Legacy fields (kept for compatibility)
+    # --------------------------------------------------
+    num_template: int = 4
+    center_jitter: float = 2.0
+    scale_jitter: float = 0.25
 
     # --------------------------------------------------
     # GOT-10K specific label handling
@@ -190,7 +241,13 @@ class Config:
 
 
 def get_config() -> Config:
-    return Config()
+    cfg = Config()
+
+    # legacy compatibility
+    if not hasattr(cfg.data, "num_templates"):
+        cfg.data.num_templates = cfg.data.num_template
+
+    return cfg
 
 
 def get_config_dict() -> Dict[str, Any]:
