@@ -79,7 +79,7 @@ class TrainConfig:
     batch_size: int = 8
     lr: float = 1e-4
     weight_decay: float = 1e-4
-    epochs: int = 100
+    epochs: int = 300
 
     # --------------------------------------------------
     # Scheduler
