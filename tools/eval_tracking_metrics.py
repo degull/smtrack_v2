@@ -25,6 +25,33 @@ IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 
 
 # =========================================================
+# RGB-safe utils
+# =========================================================
+def ensure_pil_rgb(img: Image.Image) -> Image.Image:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def open_image_rgb(path: str) -> Image.Image:
+    return Image.open(path).convert("RGB")
+
+
+def image_to_numpy_rgb(img: Image.Image) -> np.ndarray:
+    img = ensure_pil_rgb(img)
+    arr = np.array(img, dtype=np.uint8)
+
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
+        arr = arr[:, :, :3]
+
+    return arr
+
+
+# =========================================================
 # Basic utils
 # =========================================================
 def ensure_dir(path: str) -> None:
@@ -36,9 +63,16 @@ def get_device() -> torch.device:
 
 
 def pil_to_tensor(img: Image.Image) -> torch.Tensor:
+    img = ensure_pil_rgb(img)
     arr = np.array(img, dtype=np.float32) / 255.0
+
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
+        arr = arr[:, :, :3]
+
     arr = arr.transpose(2, 0, 1)
     return torch.from_numpy(arr)
 
@@ -184,9 +218,9 @@ def _crop_with_padding(
     x2: float,
     y2: float,
 ) -> Tuple[Image.Image, int, int, int, int, float, float, float, float]:
+    image = ensure_pil_rgb(image)
     img_w, img_h = image.size
 
-    # sanitize coordinates before ceil/int conversion
     vals = np.array([x1, y1, x2, y2], dtype=np.float32)
     if not np.isfinite(vals).all():
         cx = img_w * 0.5
@@ -203,28 +237,20 @@ def _crop_with_padding(
     bottom_pad = int(max(0.0, math.ceil(y2 - img_h)))
 
     if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
-        img_np = np.array(image)
-        if img_np.ndim == 2:
-            avg_chans = float(np.mean(img_np))
-            padded = np.pad(
-                img_np,
-                ((top_pad, bottom_pad), (left_pad, right_pad)),
-                mode="constant",
-                constant_values=avg_chans,
-            )
-        else:
-            avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
-            padded = np.zeros(
-                (
-                    img_h + top_pad + bottom_pad,
-                    img_w + left_pad + right_pad,
-                    img_np.shape[2],
-                ),
-                dtype=np.uint8,
-            )
-            padded[:] = avg_chans
-            padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
-        image_pad = Image.fromarray(padded)
+        img_np = image_to_numpy_rgb(image)
+
+        avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
+        padded = np.zeros(
+            (
+                img_h + top_pad + bottom_pad,
+                img_w + left_pad + right_pad,
+                3,
+            ),
+            dtype=np.uint8,
+        )
+        padded[:] = avg_chans
+        padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
+        image_pad = Image.fromarray(padded, mode="RGB")
     else:
         image_pad = image
 
@@ -241,6 +267,7 @@ def _crop_with_padding(
             int(round(y2_pad)),
         )
     )
+    crop = ensure_pil_rgb(crop)
 
     return crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad
 
@@ -251,6 +278,7 @@ def sample_target_for_inference(
     area_factor: float,
     output_size: int,
 ) -> Tuple[Image.Image, Dict[str, float]]:
+    image = ensure_pil_rgb(image)
     img_w, img_h = image.size
 
     if not is_finite_box_xywh(bbox_xywh, min_size=2.0):
@@ -273,6 +301,7 @@ def sample_target_for_inference(
     crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad = _crop_with_padding(
         image, x1, y1, x2, y2
     )
+    crop = ensure_pil_rgb(crop)
     crop = crop.resize((output_size, output_size), Image.BILINEAR)
 
     crop_info = {
@@ -424,6 +453,7 @@ class SMTrackEvaluator:
         print(f"[Checkpoint] Unexpected keys: {len(unexpected)}")
 
     def _preprocess_crop(self, crop: Image.Image) -> torch.Tensor:
+        crop = ensure_pil_rgb(crop)
         x = pil_to_tensor(crop)
         x = normalize_tensor(x, self.mean, self.std)
         return x.unsqueeze(0).to(self.device)
@@ -433,9 +463,9 @@ class SMTrackEvaluator:
             raise RuntimeError("template_memory is empty")
 
         if len(self.template_memory) == 1:
-            return self.template_memory[0]
+            return self.template_memory[0].to(self.device)   # [1,3,H,W]
 
-        stacked = torch.stack([t.squeeze(0) for t in self.template_memory], dim=1)  # [1,T,C,H,W]
+        stacked = torch.stack(self.template_memory, dim=1)   # [1,T,3,H,W]
         return stacked.to(self.device)
 
     def _extract_template(self, image: Image.Image, box_xywh: np.ndarray) -> torch.Tensor:
@@ -448,6 +478,7 @@ class SMTrackEvaluator:
         return self._preprocess_crop(crop)
 
     def initialize(self, first_frame: Image.Image, init_box_xywh: np.ndarray) -> None:
+        first_frame = ensure_pil_rgb(first_frame)
         img_w, img_h = first_frame.size
         init_box_xywh = clip_box_xywh(init_box_xywh.astype(np.float32), img_w, img_h, min_size=2.0)
 
@@ -459,6 +490,8 @@ class SMTrackEvaluator:
 
     @torch.no_grad()
     def track(self, image: Image.Image, frame_idx: int) -> Tuple[np.ndarray, float]:
+        image = ensure_pil_rgb(image)
+
         if self.prev_box_xywh is None:
             raise RuntimeError("Tracker must be initialized first.")
 
@@ -535,7 +568,7 @@ def draw_tracking_result(
     pred_box_xywh: np.ndarray,
     text: str = "",
 ) -> Image.Image:
-    img = image.copy()
+    img = ensure_pil_rgb(image.copy())
     draw = ImageDraw.Draw(img)
 
     gt_xyxy = xywh_to_xyxy(gt_box_xywh).tolist()
@@ -561,7 +594,7 @@ def evaluate_one_sequence(
     image_paths = seq.image_paths
     gt_boxes = seq.gt_boxes
 
-    first_img = Image.open(image_paths[0]).convert("RGB")
+    first_img = open_image_rgb(image_paths[0])
     tracker.initialize(first_img, gt_boxes[0])
 
     pred_boxes: List[List[float]] = [gt_boxes[0].astype(np.float32).tolist()]
@@ -569,14 +602,19 @@ def evaluate_one_sequence(
     ious: List[float] = []
 
     for idx in range(1, len(image_paths)):
-        img = Image.open(image_paths[idx]).convert("RGB")
+        img = open_image_rgb(image_paths[idx])
         gt_box = gt_boxes[idx].astype(np.float32)
 
         try:
             pred_box, pred_score = tracker.track(img, frame_idx=idx)
         except Exception as e:
             print(f"[Warning] sequence={seq.name} frame={idx} tracking failed: {e}")
-            pred_box = clip_box_xywh(tracker.prev_box_xywh if tracker.prev_box_xywh is not None else gt_box, img.size[0], img.size[1], min_size=2.0)
+            pred_box = clip_box_xywh(
+                tracker.prev_box_xywh if tracker.prev_box_xywh is not None else gt_box,
+                img.size[0],
+                img.size[1],
+                min_size=2.0,
+            )
             pred_score = 0.0
             tracker.h_prev_list = None
             tracker.prev_box_xywh = pred_box

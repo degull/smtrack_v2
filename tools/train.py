@@ -7,13 +7,14 @@ import math
 import os
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
@@ -35,6 +36,9 @@ from utils.misc import (
 )
 
 
+# =========================================================
+# Visualization / logging utils
+# =========================================================
 def denormalize_image_tensor(
     x: torch.Tensor,
     mean: Tuple[float, float, float],
@@ -47,10 +51,38 @@ def denormalize_image_tensor(
 
 
 def tensor_to_pil_image(x: torch.Tensor) -> Image.Image:
-    x = x.detach().cpu().clamp(0.0, 1.0)
-    x = (x * 255.0).byte()
+    """
+    RGB-safe tensor -> PIL conversion for training previews.
+    Supports:
+      - [3, H, W]
+      - [1, H, W]
+      - [4, H, W]  -> drop alpha
+    """
+    x = x.detach().cpu().float().clamp(0.0, 1.0)
+
+    if x.ndim != 3:
+        raise ValueError(f"Expected image tensor with shape [C,H,W], got {list(x.shape)}")
+
+    c, h, w = x.shape
+
+    if c == 1:
+        x = x.repeat(3, 1, 1)
+    elif c >= 4:
+        x = x[:3]
+    elif c != 3:
+        raise ValueError(f"Unsupported channel count in tensor_to_pil_image: {c}")
+
+    x = (x * 255.0).round().byte()
     x = x.permute(1, 2, 0).numpy()
-    return Image.fromarray(x)
+
+    if x.ndim == 2:
+        x = np.stack([x, x, x], axis=-1)
+    elif x.ndim == 3 and x.shape[2] == 1:
+        x = np.repeat(x, 3, axis=2)
+    elif x.ndim == 3 and x.shape[2] >= 4:
+        x = x[:, :, :3]
+
+    return Image.fromarray(x, mode="RGB")
 
 
 def cxcywh_norm_to_xyxy_pixel(box: torch.Tensor, size: int) -> torch.Tensor:
@@ -69,7 +101,7 @@ def draw_boxes_on_search_image(
     title_text: str = "",
 ) -> None:
     img = denormalize_image_tensor(search_tensor, mean, std)
-    img_pil = tensor_to_pil_image(img)
+    img_pil = tensor_to_pil_image(img).convert("RGB")
     draw = ImageDraw.Draw(img_pil)
 
     size = img_pil.size[0]
@@ -122,11 +154,23 @@ def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None
     plt.plot(epochs, history["val_score"], label="val_score")
     plt.xlabel("Epoch")
     plt.ylabel("Score")
-    plt.title("Training / Validation Quality Score")
+    plt.title("Training / Validation Score")
     plt.legend()
     plt.grid(True)
     plt.tight_layout()
     plt.savefig(os.path.join(save_dir, "score_curve.png"))
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    plt.plot(epochs, history["train_state_norm"], label="train_state_norm")
+    plt.plot(epochs, history["val_state_norm"], label="val_state_norm")
+    plt.xlabel("Epoch")
+    plt.ylabel("State Norm")
+    plt.title("Training / Validation State Norm")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, "state_norm_curve.png"))
     plt.close()
 
     plt.figure(figsize=(8, 5))
@@ -146,6 +190,9 @@ def save_history_json(history: Dict[str, List[float]], save_path: str) -> None:
         json.dump(history, f, indent=2)
 
 
+# =========================================================
+# Metric utils
+# =========================================================
 def compute_batch_iou(pred_boxes: torch.Tensor, target_boxes: torch.Tensor) -> torch.Tensor:
     pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
     target_xyxy = box_cxcywh_to_xyxy(target_boxes)
@@ -168,6 +215,9 @@ def build_quality_targets(
     return quality
 
 
+# =========================================================
+# Config getters
+# =========================================================
 def get_num_workers(cfg) -> int:
     return int(getattr(cfg.train, "num_workers", 4))
 
@@ -204,25 +254,50 @@ def get_num_templates(cfg) -> int:
     return int(getattr(cfg.data, "num_templates", 1))
 
 
+# -------- state stability config --------
+def get_use_state_stability(cfg) -> bool:
+    return bool(getattr(cfg.train, "use_state_stability", True))
+
+
+def get_state_clip_value(cfg) -> float:
+    return float(getattr(cfg.train, "state_clip_value", 10.0))
+
+
+def get_state_norm_clip_value(cfg) -> float:
+    return float(getattr(cfg.train, "state_norm_clip_value", 200.0))
+
+
+def get_state_reset_threshold(cfg) -> float:
+    return float(getattr(cfg.train, "state_reset_threshold", 1000.0))
+
+
+def get_skip_nonfinite_outputs(cfg) -> bool:
+    return bool(getattr(cfg.train, "skip_nonfinite_outputs", True))
+
+
+def get_state_stability_eps(cfg) -> float:
+    return float(getattr(cfg.train, "state_stability_eps", 1e-6))
+
+
 def build_temporal_weights(seq_len: int, cfg, device: torch.device) -> torch.Tensor:
     mode = str(getattr(cfg.train, "temporal_loss_type", "weighted")).lower()
     raw = tuple(getattr(cfg.train, "temporal_loss_weights", (0.2, 0.3, 0.5)))
 
     if mode == "mean":
         w = torch.ones(seq_len, device=device, dtype=torch.float32)
-        w = w / w.sum()
-        return w
+        return w / w.sum().clamp_min(1e-6)
 
     if len(raw) == seq_len:
         w = torch.tensor(raw, device=device, dtype=torch.float32)
-        w = w / w.sum().clamp_min(1e-6)
-        return w
+        return w / w.sum().clamp_min(1e-6)
 
     w = torch.arange(1, seq_len + 1, device=device, dtype=torch.float32)
-    w = w / w.sum().clamp_min(1e-6)
-    return w
+    return w / w.sum().clamp_min(1e-6)
 
 
+# =========================================================
+# State handling
+# =========================================================
 def detach_state_list(h_prev_list):
     if h_prev_list is None:
         return None
@@ -268,6 +343,84 @@ def compute_state_norm(h_prev_list) -> float:
     return float(sum(vals) / max(len(vals), 1)) if len(vals) > 0 else 0.0
 
 
+def is_state_list_finite(h_prev_list) -> bool:
+    if h_prev_list is None:
+        return True
+    if isinstance(h_prev_list, (list, tuple)):
+        for x in h_prev_list:
+            if torch.is_tensor(x) and not torch.isfinite(x).all():
+                return False
+        return True
+    if torch.is_tensor(h_prev_list):
+        return bool(torch.isfinite(h_prev_list).all())
+    return True
+
+
+def stabilize_state_tensor(
+    x: torch.Tensor,
+    clip_value: float,
+    norm_clip_value: float,
+    eps: float,
+) -> torch.Tensor:
+    x = torch.clamp(x, min=-clip_value, max=clip_value)
+
+    flat = x.flatten(start_dim=1)
+    norms = torch.norm(flat, dim=1, keepdim=True).clamp_min(eps)
+    scale = torch.clamp(norm_clip_value / norms, max=1.0)
+    flat = flat * scale
+    x = flat.view_as(x)
+    return x
+
+
+def stabilize_state_list(h_prev_list, cfg):
+    if h_prev_list is None:
+        return None
+
+    if not get_use_state_stability(cfg):
+        return h_prev_list
+
+    clip_value = get_state_clip_value(cfg)
+    norm_clip_value = get_state_norm_clip_value(cfg)
+    eps = get_state_stability_eps(cfg)
+
+    if isinstance(h_prev_list, (list, tuple)):
+        out = []
+        for x in h_prev_list:
+            if torch.is_tensor(x):
+                if not torch.isfinite(x).all():
+                    return None
+                out.append(stabilize_state_tensor(x, clip_value, norm_clip_value, eps))
+            else:
+                out.append(x)
+        return out
+
+    if torch.is_tensor(h_prev_list):
+        if not torch.isfinite(h_prev_list).all():
+            return None
+        return stabilize_state_tensor(h_prev_list, clip_value, norm_clip_value, eps)
+
+    return h_prev_list
+
+
+def maybe_reset_state_list(h_prev_list, cfg):
+    """
+    Reset state if norm is too large or contains non-finite values.
+    """
+    if h_prev_list is None:
+        return None
+
+    if not is_state_list_finite(h_prev_list):
+        return None
+
+    state_norm = compute_state_norm(h_prev_list)
+    if state_norm > get_state_reset_threshold(cfg):
+        return None
+    return h_prev_list
+
+
+# =========================================================
+# Batch parsing
+# =========================================================
 def temporal_batch_from_pair_batch(batch: Dict[str, torch.Tensor]):
     template = batch["template"]
     search = batch["search"]
@@ -309,6 +462,9 @@ def parse_temporal_batch(batch: Dict[str, torch.Tensor], cfg):
     return temporal_batch_from_pair_batch(batch)
 
 
+# =========================================================
+# Template memory
+# =========================================================
 def template_tensor_to_memory_list(template: torch.Tensor) -> List[torch.Tensor]:
     """
     template:
@@ -345,10 +501,12 @@ def update_template_memory(
         return [initial_template] + dynamic_templates
 
     updated = template_memory + [new_template]
-    updated = updated[-max_templates:]
-    return updated
+    return updated[-max_templates:]
 
 
+# =========================================================
+# Temporal forward
+# =========================================================
 def run_temporal_forward(
     model,
     criterion,
@@ -358,12 +516,15 @@ def run_temporal_forward(
     valid_seq: torch.Tensor,
     search_template_seq: Optional[torch.Tensor],
     cfg,
+    is_train: bool,
 ):
     """
     Temporal forward with:
       - weighted sequence loss
       - state propagation
-      - optional template-update training
+      - template-update training
+      - state stabilization / reset
+      - non-finite output guard
     """
     _, T, _, _, _ = search_seq.shape
     h_prev_list = None
@@ -392,6 +553,9 @@ def run_temporal_forward(
     keep_initial_template = get_keep_initial_template(cfg)
 
     for t in range(T):
+        h_prev_list = maybe_reset_state_list(h_prev_list, cfg)
+        h_prev_list = stabilize_state_list(h_prev_list, cfg)
+
         search_t = search_seq[:, t]
         target_boxes_t = target_seq[:, t]
         valid_mask_t = valid_seq[:, t]
@@ -408,6 +572,13 @@ def run_temporal_forward(
         pred_boxes_t = outputs["pred_boxes"]
         pred_scores_t = outputs["pred_scores"]
 
+        if get_skip_nonfinite_outputs(cfg):
+            if (not torch.isfinite(pred_boxes_t).all()) or (not torch.isfinite(pred_scores_t).all()):
+                return None, None, None, None, {
+                    "skip_batch": True,
+                    "skip_reason": "nonfinite_model_outputs",
+                }
+
         target_scores_t = build_quality_targets(
             pred_boxes=pred_boxes_t,
             target_boxes=target_boxes_t,
@@ -422,6 +593,12 @@ def run_temporal_forward(
             return_aux=True,
         )
 
+        if not torch.isfinite(loss_t):
+            return None, None, None, None, {
+                "skip_batch": True,
+                "skip_reason": "nonfinite_loss",
+            }
+
         step_losses.append(loss_t)
         step_cls.append(loss_dict_t["loss_cls"])
         step_l1.append(loss_dict_t["loss_l1"])
@@ -432,20 +609,23 @@ def run_temporal_forward(
             step_scores.append(pred_scores_t.detach().sigmoid().mean())
             step_score_targets.append(target_scores_t.detach().mean())
 
-        h_prev_list = extract_state_list_from_outputs(outputs)
+        next_state = extract_state_list_from_outputs(outputs)
+        next_state = stabilize_state_list(next_state, cfg)
+        next_state = maybe_reset_state_list(next_state, cfg)
+        h_prev_list = next_state
 
         if h_prev_list is not None and ((t + 1) % state_detach_interval == 0):
             h_prev_list = detach_state_list(h_prev_list)
 
-        # template update training to reduce train/infer mismatch
-        # teacher forcing이 켜진 경우에만 GT template로 update
         if (
-            use_template_update_training
+            is_train
+            and use_template_update_training
             and search_template_seq is not None
             and ((t + 1) % train_template_update_interval == 0)
         ):
             use_gt_template_update = (
-                teacher_force_template and (torch.rand(1, device=search_seq.device).item() < teacher_force_prob)
+                teacher_force_template
+                and (torch.rand(1, device=search_seq.device).item() < teacher_force_prob)
             )
 
             if use_gt_template_update:
@@ -475,11 +655,15 @@ def run_temporal_forward(
         "score_tgt": float((torch.stack(step_score_targets) * seq_weights).sum().item()),
         "seq_len": T,
         "state_norm": compute_state_norm(h_prev_list),
+        "skip_batch": False,
     }
 
     return total_loss, agg_loss_dict, final_outputs, final_target_boxes, stats
 
 
+# =========================================================
+# Scheduler / checkpoint
+# =========================================================
 class WarmupCosineScheduler:
     def __init__(self, optimizer, base_lr, min_lr, total_epochs, warmup_epochs=5):
         self.optimizer = optimizer
@@ -548,6 +732,9 @@ def save_checkpoint(
     torch.save(state, save_path)
 
 
+# =========================================================
+# Train / val epoch
+# =========================================================
 def train_one_epoch(
     model,
     criterion,
@@ -574,6 +761,7 @@ def train_one_epoch(
     state_norm_meter = AverageMeter("state_norm")
 
     num_batches = len(loader)
+    skipped_batches = 0
 
     for batch_idx, batch in enumerate(loader, start=1):
         batch = to_device(batch, device)
@@ -592,12 +780,22 @@ def train_one_epoch(
                 valid_seq=valid_seq,
                 search_template_seq=search_template_seq,
                 cfg=cfg,
+                is_train=True,
             )
 
-        if not torch.isfinite(loss):
+        if stats is not None and stats.get("skip_batch", False):
+            skipped_batches += 1
             print(
-                f"[Warning] Non-finite loss detected at epoch={epoch}, batch={batch_idx}. "
-                f"Skipping this batch."
+                f"[Warning] Skip batch at epoch={epoch}, batch={batch_idx}, "
+                f"reason={stats.get('skip_reason', 'unknown')}"
+            )
+            optimizer.zero_grad(set_to_none=True)
+            continue
+
+        if loss is None or (not torch.isfinite(loss)):
+            skipped_batches += 1
+            print(
+                f"[Warning] Non-finite loss detected at epoch={epoch}, batch={batch_idx}. Skipping."
             )
             optimizer.zero_grad(set_to_none=True)
             continue
@@ -644,6 +842,7 @@ def train_one_epoch(
             f"ScoreTgt {score_target_meter.avg:.4f} | "
             f"SeqLen {seq_len_meter.avg:.2f} | "
             f"StateNorm {state_norm_meter.avg:.4f} | "
+            f"Skipped {skipped_batches} | "
             f"LR {lr_now:.6e} | "
             f"ETA {epoch_eta}"
         )
@@ -675,6 +874,7 @@ def train_one_epoch(
         "score": score_meter.avg,
         "seq_len": seq_len_meter.avg,
         "state_norm": state_norm_meter.avg,
+        "skipped_batches": skipped_batches,
     }
 
 
@@ -703,6 +903,7 @@ def validate_one_epoch(
 
     num_batches = len(loader)
     start_time = time.time()
+    skipped_batches = 0
 
     for batch_idx, batch in enumerate(loader, start=1):
         batch = to_device(batch, device)
@@ -718,7 +919,21 @@ def validate_one_epoch(
             valid_seq=valid_seq,
             search_template_seq=search_template_seq,
             cfg=cfg,
+            is_train=False,
         )
+
+        if stats is not None and stats.get("skip_batch", False):
+            skipped_batches += 1
+            print(
+                f"[Warning] Skip val batch at epoch={epoch}, batch={batch_idx}, "
+                f"reason={stats.get('skip_reason', 'unknown')}"
+            )
+            continue
+
+        if loss is None or (not torch.isfinite(loss)):
+            skipped_batches += 1
+            print(f"[Warning] Non-finite val loss at epoch={epoch}, batch={batch_idx}. Skipping.")
+            continue
 
         pred_boxes = final_outputs["pred_boxes"]
         pred_scores = final_outputs["pred_scores"]
@@ -748,6 +963,7 @@ def validate_one_epoch(
             f"ScoreTgt {score_target_meter.avg:.4f} | "
             f"SeqLen {seq_len_meter.avg:.2f} | "
             f"StateNorm {state_norm_meter.avg:.4f} | "
+            f"Skipped {skipped_batches} | "
             f"ETA {eta}"
         )
 
@@ -778,9 +994,13 @@ def validate_one_epoch(
         "score": score_meter.avg,
         "seq_len": seq_len_meter.avg,
         "state_norm": state_norm_meter.avg,
+        "skipped_batches": skipped_batches,
     }
 
 
+# =========================================================
+# Main
+# =========================================================
 def main():
     cfg = get_config()
     set_seed(cfg.train.seed)
@@ -879,6 +1099,10 @@ def main():
     print(f"[Train Template Update Interval] {get_train_template_update_interval(cfg)}")
     print(f"[Temporal Loss Type] {cfg.train.temporal_loss_type}")
     print(f"[Temporal Loss Weights] {cfg.train.temporal_loss_weights}")
+    print(f"[Use State Stability] {get_use_state_stability(cfg)}")
+    print(f"[State Clip Value] {get_state_clip_value(cfg)}")
+    print(f"[State Norm Clip Value] {get_state_norm_clip_value(cfg)}")
+    print(f"[State Reset Threshold] {get_state_reset_threshold(cfg)}")
 
     history = {
         "train_loss": [],
@@ -979,7 +1203,8 @@ def main():
             f"IoU {train_stats['iou']:.4f} | "
             f"Score {train_stats['score']:.4f} | "
             f"SeqLen {train_stats['seq_len']:.2f} | "
-            f"StateNorm {train_stats['state_norm']:.4f}"
+            f"StateNorm {train_stats['state_norm']:.4f} | "
+            f"Skipped {train_stats['skipped_batches']}"
         )
         print(
             f"[Valid] Loss {val_stats['loss']:.4f} | "
@@ -989,7 +1214,8 @@ def main():
             f"IoU {val_stats['iou']:.4f} | "
             f"Score {val_stats['score']:.4f} | "
             f"SeqLen {val_stats['seq_len']:.2f} | "
-            f"StateNorm {val_stats['state_norm']:.4f}"
+            f"StateNorm {val_stats['state_norm']:.4f} | "
+            f"Skipped {val_stats['skipped_batches']}"
         )
         print(f"[LR] {optimizer.param_groups[0]['lr']:.6e}")
         print("-" * 120)

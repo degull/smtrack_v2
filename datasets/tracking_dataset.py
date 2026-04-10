@@ -23,10 +23,40 @@ from torch.utils.data import Dataset
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 
 
-def pil_to_tensor(img: Image.Image) -> torch.Tensor:
-    arr = np.array(img, dtype=np.float32) / 255.0
+# =========================================================
+# RGB-safe image utils
+# =========================================================
+def ensure_pil_rgb(img: Image.Image) -> Image.Image:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def image_to_numpy_rgb(img: Image.Image) -> np.ndarray:
+    img = ensure_pil_rgb(img)
+    arr = np.array(img, dtype=np.uint8)
+
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
+        arr = arr[:, :, :3]
+
+    return arr
+
+
+def pil_to_tensor(img: Image.Image) -> torch.Tensor:
+    img = ensure_pil_rgb(img)
+    arr = np.array(img, dtype=np.float32) / 255.0
+
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
+        arr = arr[:, :, :3]
+
     arr = arr.transpose(2, 0, 1)  # HWC -> CHW
     return torch.from_numpy(arr)
 
@@ -148,6 +178,7 @@ def _crop_with_padding(
     x2: float,
     y2: float,
 ) -> Tuple[Image.Image, int, int, int, int, float, float, float, float]:
+    image = ensure_pil_rgb(image)
     img_w, img_h = image.size
 
     left_pad = int(max(0.0, math.ceil(-x1)))
@@ -156,28 +187,20 @@ def _crop_with_padding(
     bottom_pad = int(max(0.0, math.ceil(y2 - img_h)))
 
     if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
-        img_np = np.array(image)
-        if img_np.ndim == 2:
-            avg_chans = float(np.mean(img_np))
-            padded = np.pad(
-                img_np,
-                ((top_pad, bottom_pad), (left_pad, right_pad)),
-                mode="constant",
-                constant_values=avg_chans,
-            )
-        else:
-            avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
-            padded = np.zeros(
-                (
-                    img_h + top_pad + bottom_pad,
-                    img_w + left_pad + right_pad,
-                    img_np.shape[2],
-                ),
-                dtype=np.uint8,
-            )
-            padded[:] = avg_chans
-            padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
-        image_pad = Image.fromarray(padded)
+        img_np = image_to_numpy_rgb(image)
+
+        avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
+        padded = np.zeros(
+            (
+                img_h + top_pad + bottom_pad,
+                img_w + left_pad + right_pad,
+                3,
+            ),
+            dtype=np.uint8,
+        )
+        padded[:] = avg_chans
+        padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
+        image_pad = Image.fromarray(padded, mode="RGB")
     else:
         image_pad = image
 
@@ -194,6 +217,7 @@ def _crop_with_padding(
             int(round(y2_pad)),
         )
     )
+    crop = ensure_pil_rgb(crop)
 
     return crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad
 
@@ -204,6 +228,7 @@ def sample_target(
     search_area_factor: float,
     output_size: int,
 ) -> Tuple[Image.Image, np.ndarray, Dict[str, float]]:
+    image = ensure_pil_rgb(image)
     x, y, w, h = bbox_xywh.astype(np.float32)
 
     cx = x + 0.5 * w
@@ -220,6 +245,7 @@ def sample_target(
     crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad = _crop_with_padding(
         image, x1, y1, x2, y2
     )
+    crop = ensure_pil_rgb(crop)
     crop = crop.resize((output_size, output_size), Image.BILINEAR)
 
     scale_x = output_size / max((x2_pad - x1_pad), 1e-6)
@@ -300,6 +326,7 @@ def sample_target_with_reference(
     search_area_factor: float,
     output_size: int,
 ) -> Tuple[Image.Image, np.ndarray, Dict[str, float]]:
+    image = ensure_pil_rgb(image)
     x_ref, y_ref, w_ref, h_ref = reference_bbox_xywh.astype(np.float32)
     x_gt, y_gt, w_gt, h_gt = gt_bbox_xywh.astype(np.float32)
 
@@ -317,6 +344,7 @@ def sample_target_with_reference(
     crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad = _crop_with_padding(
         image, x1, y1, x2, y2
     )
+    crop = ensure_pil_rgb(crop)
     crop = crop.resize((output_size, output_size), Image.BILINEAR)
 
     scale_x = output_size / max((x2_pad - x1_pad), 1e-6)
@@ -655,6 +683,9 @@ class GOT10KTrackingDataset(Dataset):
         template_img: Image.Image,
         search_img: Image.Image,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        template_img = ensure_pil_rgb(template_img)
+        search_img = ensure_pil_rgb(search_img)
+
         if self.transform is not None:
             template_t, search_t = self.transform(template_img, search_img)
         else:
@@ -698,6 +729,10 @@ class GOT10KTrackingDataset(Dataset):
             search_template_seq_tensor:
                 [Ts,C,Ht,Wt]
         """
+        template_crops = [ensure_pil_rgb(x) for x in template_crops]
+        search_crops = [ensure_pil_rgb(x) for x in search_crops]
+        search_template_crops = [ensure_pil_rgb(x) for x in search_template_crops]
+
         if self.transform is None:
             template_tensors = [pil_to_tensor(x) for x in template_crops]
             search_tensors = [pil_to_tensor(x) for x in search_crops]
@@ -758,7 +793,7 @@ class GOT10KTrackingDataset(Dataset):
                 search_area_factor=self.template_factor,
                 output_size=self.template_size,
             )
-            template_crops.append(crop)
+            template_crops.append(ensure_pil_rgb(crop))
             template_boxes_crop_xyxy.append(box_crop_xyxy)
             template_crop_infos.append(crop_info)
 
@@ -768,11 +803,9 @@ class GOT10KTrackingDataset(Dataset):
         search_reference_boxes_xywh: List[np.ndarray] = []
         search_noise_flags: List[float] = []
 
-        # template-sized update candidates from search frames
         search_template_crops: List[Image.Image] = []
 
         for img, gt_box_xywh in zip(search_imgs, search_boxes_xywh):
-            # search crop for tracking
             ref_box_xywh, noise_flag = self._make_search_reference_box(gt_box_xywh, img)
             crop, box_crop_xyxy, crop_info = sample_target_with_reference(
                 img,
@@ -782,7 +815,6 @@ class GOT10KTrackingDataset(Dataset):
                 output_size=self.search_size,
             )
 
-            # template update crop from GT target
             upd_crop, _, _ = sample_target(
                 img,
                 gt_box_xywh,
@@ -790,12 +822,12 @@ class GOT10KTrackingDataset(Dataset):
                 output_size=self.template_size,
             )
 
-            search_crops.append(crop)
+            search_crops.append(ensure_pil_rgb(crop))
             search_boxes_crop_xyxy.append(box_crop_xyxy)
             search_crop_infos.append(crop_info)
             search_reference_boxes_xywh.append(ref_box_xywh)
             search_noise_flags.append(noise_flag)
-            search_template_crops.append(upd_crop)
+            search_template_crops.append(ensure_pil_rgb(upd_crop))
 
         template_tensor, search_seq_tensor, search_template_seq_tensor = self._apply_sequence_transforms(
             template_crops=template_crops,
