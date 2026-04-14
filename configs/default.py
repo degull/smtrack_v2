@@ -62,6 +62,23 @@ class ModelConfig:
     bbox_head_dim: int = 256
     bbox_head_layers: int = 3
 
+    # Residual / stabilization branch
+    use_residual_box_head: bool = True
+    residual_box_hidden_dim: int = 128
+    residual_box_use_prev_box: bool = True
+    residual_box_use_prev_state: bool = True
+    residual_box_delta_scale: float = 1.0
+
+    # --------------------------------------------------
+    # Reliability / State correction
+    # --------------------------------------------------
+    use_state_reliability: bool = True
+    reliability_hidden_dim: int = 128
+    reliability_use_sigmoid: bool = True
+    use_state_correction: bool = True
+    state_correction_hidden_dim: int = 128
+    state_correction_scale: float = 0.1
+
     # --------------------------------------------------
     # Multi-template
     # --------------------------------------------------
@@ -106,24 +123,38 @@ class TrainConfig:
     # --------------------------------------------------
     # Temporal training
     # --------------------------------------------------
-    temporal_unroll: int = 3
-    state_detach_interval: int = 3
+    temporal_unroll: int = 5
+    state_detach_interval: int = 5
 
     # --------------------------------------------------
     # Sequence loss weighting
     # --------------------------------------------------
     temporal_loss_type: str = "weighted"  # mean | weighted
-    temporal_loss_weights: Tuple[float, ...] = (0.2, 0.3, 0.5)
+    temporal_loss_weights: Tuple[float, ...] = (0.10, 0.15, 0.20, 0.25, 0.30)
 
     # --------------------------------------------------
     # Template update training
-    # 초반 수렴 안정화를 위해 update 강도를 완화
     # --------------------------------------------------
     use_template_update_training: bool = True
-    train_template_update_interval: int = 2
+    train_template_update_interval: int = 3
     teacher_force_template: bool = True
-    teacher_force_prob: float = 0.5
+    teacher_force_prob: float = 0.3
     keep_initial_template: bool = True
+
+    # Teacher forcing schedule
+    use_teacher_force_schedule: bool = True
+    teacher_force_prob_start: float = 0.5
+    teacher_force_prob_mid: float = 0.3
+    teacher_force_prob_end: float = 0.1
+    teacher_force_mid_epoch: int = 40
+    teacher_force_end_epoch: int = 80
+
+    # --------------------------------------------------
+    # Online / autoregressive training options
+    # --------------------------------------------------
+    use_autoregressive_rollout: bool = True
+    rollout_use_pred_box_prob: float = 0.7
+    rollout_grad_through_time: bool = True
 
     # --------------------------------------------------
     # Loss weights
@@ -132,6 +163,19 @@ class TrainConfig:
     l1_loss_weight: float = 5.0
     giou_loss_weight: float = 2.0
 
+    # Temporal regularization
+    use_temporal_loss: bool = True
+    temporal_loss_weight: float = 0.3
+    temporal_center_weight: float = 1.0
+    temporal_size_weight: float = 0.25
+    temporal_smooth_only_positive: bool = False
+
+    # Reliability / correction loss
+    use_reliability_loss: bool = False
+    reliability_loss_weight: float = 0.05
+    use_correction_reg_loss: bool = False
+    correction_reg_loss_weight: float = 0.01
+
     # --------------------------------------------------
     # Logging / Save
     # --------------------------------------------------
@@ -139,6 +183,20 @@ class TrainConfig:
     save_freq: int = 1
     output_dir: str = "./checkpoints"
     exp_name: str = "smtrack_sair"
+
+    # --------------------------------------------------
+    # Validation
+    # --------------------------------------------------
+    val_freq: int = 1
+    use_online_validation: bool = True
+    online_val_freq: int = 1
+    online_val_max_sequences: int = 50
+    online_val_visualize: bool = False
+    online_val_save_dir: str = "./checkpoints/online_val"
+
+    # Drift metric
+    drift_iou_threshold: float = 0.2
+    drift_patience: int = 3
 
 
 @dataclass
@@ -162,8 +220,11 @@ class DataConfig:
     # Sequence sampling
     # --------------------------------------------------
     num_templates: int = 4
-    sequence_length: int = 3
+    sequence_length: int = 7
     return_sequence: bool = True
+    train_sequence_length: int = 5
+    val_sequence_length: int = 5
+    online_val_sequence_length: int = 7
 
     # --------------------------------------------------
     # Frame sampling
@@ -180,14 +241,13 @@ class DataConfig:
 
     # --------------------------------------------------
     # Drift-aware search noise
-    # 초반 학습 안정화를 위해 noise 강도 완화
     # --------------------------------------------------
     enable_search_noise: bool = True
-    search_noise_prob: float = 0.3
-    center_jitter_factor: float = 0.15
-    scale_jitter_factor: float = 0.08
-    aspect_jitter_factor: float = 0.05
-    box_perturb_factor: float = 0.05
+    search_noise_prob: float = 0.5
+    center_jitter_factor: float = 0.20
+    scale_jitter_factor: float = 0.10
+    aspect_jitter_factor: float = 0.08
+    box_perturb_factor: float = 0.08
     min_box_size: float = 2.0
 
     # --------------------------------------------------
@@ -223,6 +283,33 @@ class TestConfig:
     visualize: bool = False
     save_dir: str = "./results"
 
+    # --------------------------------------------------
+    # Stable online inference
+    # --------------------------------------------------
+    accept_score_threshold: float = 0.50
+    template_update_score_threshold: float = 0.70
+
+    reject_edge_sticky: bool = True
+    reject_edge_score_threshold: float = 0.75
+
+    max_center_shift_ratio: float = 0.30
+
+    # NOTE:
+    # scale change는 reject 기준이 아니라 clamp 참고 기준으로 사용하는 것을 권장
+    max_scale_change: float = 2.20
+
+    smooth_alpha: float = 0.25
+    size_clamp_min_scale: float = 0.70
+    size_clamp_max_scale: float = 1.60
+
+    # --------------------------------------------------
+    # Online evaluation metrics
+    # --------------------------------------------------
+    compute_mean_iou: bool = True
+    compute_drift_rate: bool = True
+    drift_iou_threshold: float = 0.2
+    drift_patience: int = 3
+
 
 @dataclass
 class Config:
@@ -243,9 +330,29 @@ class Config:
 def get_config() -> Config:
     cfg = Config()
 
-    # legacy compatibility
+    # --------------------------------------------------
+    # Legacy compatibility
+    # --------------------------------------------------
     if not hasattr(cfg.data, "num_templates"):
         cfg.data.num_templates = cfg.data.num_template
+
+    # temporal_unroll과 sequence_length 최소 정합성
+    if cfg.train.temporal_unroll > cfg.data.train_sequence_length:
+        cfg.train.temporal_unroll = cfg.data.train_sequence_length
+
+    # temporal weights 길이 보정
+    if len(cfg.train.temporal_loss_weights) != cfg.train.temporal_unroll:
+        if cfg.train.temporal_unroll == 3:
+            cfg.train.temporal_loss_weights = (0.2, 0.3, 0.5)
+        elif cfg.train.temporal_unroll == 5:
+            cfg.train.temporal_loss_weights = (0.10, 0.15, 0.20, 0.25, 0.30)
+        elif cfg.train.temporal_unroll == 7:
+            cfg.train.temporal_loss_weights = (0.06, 0.08, 0.10, 0.14, 0.18, 0.20, 0.24)
+        else:
+            uniform_w = 1.0 / float(cfg.train.temporal_unroll)
+            cfg.train.temporal_loss_weights = tuple(
+                [uniform_w for _ in range(cfg.train.temporal_unroll)]
+            )
 
     return cfg
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import warnings
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 import torch
 from PIL import Image
+from PIL.Image import DecompressionBombWarning
 from torch.utils.data import Dataset
 
 
@@ -476,8 +478,16 @@ class GOT10KTrackingDataset(Dataset):
         self.std = tuple(cfg.data.std)
 
         self.num_templates = int(getattr(cfg.data, "num_templates", 1))
-        self.sequence_length = int(getattr(cfg.data, "sequence_length", 3))
         self.return_sequence = bool(getattr(cfg.data, "return_sequence", True))
+
+        # split-aware sequence length
+        default_seq_len = int(getattr(cfg.data, "sequence_length", 3))
+        if split == "train":
+            self.sequence_length = int(getattr(cfg.data, "train_sequence_length", default_seq_len))
+        elif split == "val":
+            self.sequence_length = int(getattr(cfg.data, "val_sequence_length", default_seq_len))
+        else:
+            self.sequence_length = int(getattr(cfg.data, "online_val_sequence_length", default_seq_len))
 
         self.enable_search_noise = bool(getattr(cfg.data, "enable_search_noise", True))
         self.search_noise_prob = float(getattr(cfg.data, "search_noise_prob", 1.0))
@@ -486,6 +496,12 @@ class GOT10KTrackingDataset(Dataset):
         self.aspect_jitter_factor = float(getattr(cfg.data, "aspect_jitter_factor", 0.10))
         self.box_perturb_factor = float(getattr(cfg.data, "box_perturb_factor", 0.10))
         self.min_box_size = float(getattr(cfg.data, "min_box_size", 2.0))
+
+        # large image guard
+        self.max_image_pixels = int(getattr(cfg.data, "max_image_pixels", 80_000_000))
+        self.max_image_side = int(getattr(cfg.data, "max_image_side", 8192))
+        self.max_retry = int(getattr(cfg.data, "max_retry", 20))
+        self.verbose_large_image_warning = bool(getattr(cfg.data, "verbose_large_image_warning", True))
 
         if not os.path.isdir(self.split_dir):
             raise FileNotFoundError(f"Split directory not found: {self.split_dir}")
@@ -522,6 +538,9 @@ class GOT10KTrackingDataset(Dataset):
         print(f"  aspect_jitter_factor  : {self.aspect_jitter_factor}")
         print(f"  box_perturb_factor    : {self.box_perturb_factor}")
         print(f"  min_box_size          : {self.min_box_size}")
+        print(f"  max_image_pixels      : {self.max_image_pixels}")
+        print(f"  max_image_side        : {self.max_image_side}")
+        print(f"  max_retry             : {self.max_retry}")
 
     def _build_sequences(self) -> List[SequenceInfo]:
         seq_names = sorted(
@@ -598,8 +617,52 @@ class GOT10KTrackingDataset(Dataset):
         seq_id = random.choice(self._valid_seq_ids)
         return self.sequences[seq_id]
 
+    def _resize_large_image_if_needed(self, img: Image.Image, path: str) -> Image.Image:
+        img = ensure_pil_rgb(img)
+        w, h = img.size
+        pixels = int(w) * int(h)
+
+        if pixels <= self.max_image_pixels and max(w, h) <= self.max_image_side:
+            return img
+
+        scale_by_pixels = math.sqrt(self.max_image_pixels / max(float(pixels), 1.0))
+        scale_by_side = self.max_image_side / max(float(max(w, h)), 1.0)
+        scale = min(scale_by_pixels, scale_by_side, 1.0)
+
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+
+        if self.verbose_large_image_warning:
+            print(
+                f"[Large Image Resized] split={self.split} path={path} "
+                f"orig=({w},{h}) pixels={pixels} -> resized=({new_w},{new_h})"
+            )
+
+        img = img.copy()
+        img.thumbnail((new_w, new_h), Image.BILINEAR)
+        img = ensure_pil_rgb(img)
+        return img
+
     def _load_image(self, path: str) -> Image.Image:
-        return Image.open(path).convert("RGB")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", DecompressionBombWarning)
+                img = Image.open(path)
+                img.load()
+                img = img.convert("RGB")
+        except DecompressionBombWarning:
+            if self.verbose_large_image_warning:
+                print(f"[DecompressionBombWarning Caught] split={self.split} path={path}")
+
+            with Image.open(path) as img:
+                img = img.convert("RGB")
+                img = self._resize_large_image_if_needed(img, path)
+                img.load()
+        except Exception as e:
+            raise RuntimeError(f"Failed to load image: {path} | error={e}")
+
+        img = self._resize_large_image_if_needed(img, path)
+        return ensure_pil_rgb(img)
 
     def _should_apply_search_noise(self) -> bool:
         if self.split != "train":
@@ -715,20 +778,6 @@ class GOT10KTrackingDataset(Dataset):
         search_crops: List[Image.Image],
         search_template_crops: List[Image.Image],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Reuse existing pair-transform API.
-
-        Output:
-            template_tensor:
-                [C,H,W] if num_templates == 1
-                [Tt,C,H,W] if num_templates > 1
-
-            search_seq_tensor:
-                [Ts,C,H,W]
-
-            search_template_seq_tensor:
-                [Ts,C,Ht,Wt]
-        """
         template_crops = [ensure_pil_rgb(x) for x in template_crops]
         search_crops = [ensure_pil_rgb(x) for x in search_crops]
         search_template_crops = [ensure_pil_rgb(x) for x in search_template_crops]
@@ -772,7 +821,7 @@ class GOT10KTrackingDataset(Dataset):
         search_template_seq_tensor = torch.stack(search_template_tensors, dim=0)
         return template_tensor, search_seq_tensor, search_template_seq_tensor
 
-    def __getitem__(self, index: int) -> Dict[str, Any]:
+    def _build_one_sample(self) -> Dict[str, Any]:
         seq = self._sample_sequence()
         template_indices, search_indices = self._sample_clip_indices(seq)
 
@@ -945,6 +994,22 @@ class GOT10KTrackingDataset(Dataset):
         }
 
         return sample
+
+    def __getitem__(self, index: int) -> Dict[str, Any]:
+        last_error = None
+        for _ in range(self.max_retry):
+            try:
+                return self._build_one_sample()
+            except Exception as e:
+                last_error = e
+                if self.verbose_large_image_warning:
+                    print(f"[Dataset Retry] split={self.split} error={e}")
+                continue
+
+        raise RuntimeError(
+            f"Failed to build sample after {self.max_retry} retries. "
+            f"Last error: {last_error}"
+        )
 
 
 def build_tracking_dataset(cfg, split: str = "train", transform=None, normalize: bool = True):

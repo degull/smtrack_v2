@@ -89,17 +89,20 @@ class BoxHead(nn.Module):
     Inputs:
         x: [B, N, C]  search tokens after AIR
         search_grid: optional (H, W)
+        prev_box: optional [B, 4] normalized cxcywh
+        prev_state: optional [B, C] or [B, H]
 
     Outputs:
         pred_boxes : [B, 4] normalized cxcywh in [0,1]
         pred_scores: [B, 1] quality/objectness logits
 
-    Main idea:
-        1) Compute token-wise localization logits
-        2) Add center prior to stabilize tracking
-        3) Softmax over tokens to get token weights
-        4) Aggregate token features using weighted-mean + max pooling
-        5) Predict bbox + quality score from fused feature
+    Modes:
+        1) absolute mode:
+            pred_boxes = Head(F_t)
+
+        2) residual mode:
+            delta_box = Head(F_t, prev_box, prev_state)
+            pred_boxes = prev_box + delta_box_scaled
     """
 
     def __init__(
@@ -112,6 +115,11 @@ class BoxHead(nn.Module):
         center_prior_strength: float = 1.0,
         pooled_max_ratio: float = 0.5,
         score_sigmoid: bool = False,
+        use_residual_box_head: bool = False,
+        residual_box_hidden_dim: int = 128,
+        residual_box_use_prev_box: bool = True,
+        residual_box_use_prev_state: bool = True,
+        residual_box_delta_scale: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -128,6 +136,12 @@ class BoxHead(nn.Module):
         self.center_prior_strength = float(center_prior_strength)
         self.pooled_max_ratio = float(pooled_max_ratio)
         self.score_sigmoid = bool(score_sigmoid)
+
+        self.use_residual_box_head = bool(use_residual_box_head)
+        self.residual_box_hidden_dim = int(residual_box_hidden_dim)
+        self.residual_box_use_prev_box = bool(residual_box_use_prev_box)
+        self.residual_box_use_prev_state = bool(residual_box_use_prev_state)
+        self.residual_box_delta_scale = float(residual_box_delta_scale)
 
         self.norm = nn.LayerNorm(dim)
 
@@ -150,7 +164,7 @@ class BoxHead(nn.Module):
             nn.Linear(hidden_dim, dim, bias=True),
         )
 
-        # bbox head -> normalized cxcywh
+        # absolute bbox head
         self.bbox_head = MLP(
             in_dim=dim,
             hidden_dim=hidden_dim,
@@ -170,6 +184,32 @@ class BoxHead(nn.Module):
             act_layer=act_layer,
             drop=drop,
             out_activation="sigmoid" if score_sigmoid else None,
+        )
+
+        # residual branch
+        residual_in_dim = dim
+        if self.residual_box_use_prev_box:
+            residual_in_dim += 4
+        if self.residual_box_use_prev_state:
+            residual_in_dim += dim
+
+        self.residual_fuse = nn.Sequential(
+            nn.Linear(residual_in_dim, residual_box_hidden_dim, bias=True),
+            build_activation(act_layer),
+            nn.Dropout(drop),
+            nn.Linear(residual_box_hidden_dim, dim, bias=True),
+            build_activation(act_layer),
+        )
+
+        # predict delta in [-1,1], later scaled
+        self.delta_box_head = MLP(
+            in_dim=dim,
+            hidden_dim=hidden_dim,
+            out_dim=4,
+            num_layers=max(2, num_layers),
+            act_layer=act_layer,
+            drop=drop,
+            out_activation="tanh",
         )
 
     def _infer_grid(self, num_tokens: int, search_grid: Optional[Tuple[int, int]]) -> Tuple[int, int]:
@@ -224,37 +264,63 @@ class BoxHead(nn.Module):
         x: torch.Tensor,
         token_logits: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Args:
-            x           : [B, N, C]
-            token_logits: [B, N, 1]
-
-        Returns:
-            pooled        : [B, C]
-            token_weights : [B, N, 1]
-        """
         token_weights = F.softmax(token_logits, dim=1)
         pooled_mean = (x * token_weights).sum(dim=1)   # [B, C]
         pooled_max = x.max(dim=1).values               # [B, C]
         pooled = pooled_mean + self.pooled_max_ratio * pooled_max
         return pooled, token_weights
 
+    def _prepare_prev_state(
+        self,
+        prev_state: Optional[torch.Tensor],
+        pooled_refined: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Convert optional prev_state into [B, C] aligned with pooled_refined.
+        Fallback: zeros.
+        """
+        B, C = pooled_refined.shape
+        device = pooled_refined.device
+        dtype = pooled_refined.dtype
+
+        if prev_state is None:
+            return torch.zeros((B, C), device=device, dtype=dtype)
+
+        if prev_state.dim() == 3:
+            # [B, N, C] -> pooled
+            prev_state = prev_state.mean(dim=1)
+        elif prev_state.dim() != 2:
+            raise ValueError(f"prev_state must be [B,C] or [B,N,C], got {list(prev_state.shape)}")
+
+        if prev_state.shape[0] != B:
+            raise ValueError(f"prev_state batch mismatch: expected B={B}, got {prev_state.shape[0]}")
+
+        if prev_state.shape[1] != C:
+            if prev_state.shape[1] > C:
+                prev_state = prev_state[:, :C]
+            else:
+                pad = torch.zeros((B, C - prev_state.shape[1]), device=device, dtype=dtype)
+                prev_state = torch.cat([prev_state.to(device=device, dtype=dtype), pad], dim=1)
+        else:
+            prev_state = prev_state.to(device=device, dtype=dtype)
+
+        return prev_state
+
     def forward(
         self,
         x: torch.Tensor,
         search_grid: Optional[Tuple[int, int]] = None,
+        prev_box: Optional[torch.Tensor] = None,
+        prev_state: Optional[torch.Tensor] = None,
         return_aux: bool = False,
     ):
         """
         Args:
             x         : [B, N, C]
             search_grid: optional (H, W)
+            prev_box  : optional [B, 4] normalized cxcywh
+            prev_state: optional [B, C] or [B, N, C]
             return_aux: whether to return aux dict
-
-        Returns:
-            pred_boxes : [B, 4]
-            pred_scores: [B, 1]
-            aux        : optional dict
         """
         if not isinstance(x, torch.Tensor):
             raise TypeError(f"x must be torch.Tensor, got {type(x)}")
@@ -288,8 +354,39 @@ class BoxHead(nn.Module):
         pooled, token_weights = self.weighted_pool(x_norm, token_logits)
         pooled_refined = self.global_proj(pooled) + pooled
 
-        pred_boxes = self.bbox_head(pooled_refined)   # [B,4], already sigmoid
-        pred_scores = self.score_head(pooled_refined) # [B,1], logits by default
+        # score branch
+        pred_scores = self.score_head(pooled_refined)  # [B,1], logits by default
+
+        # box branch
+        if self.use_residual_box_head and prev_box is not None:
+            if prev_box.dim() != 2 or prev_box.shape[-1] != 4:
+                raise ValueError(f"prev_box must be [B,4], got {list(prev_box.shape)}")
+            if prev_box.shape[0] != B:
+                raise ValueError(f"prev_box batch mismatch: expected B={B}, got {prev_box.shape[0]}")
+
+            residual_inputs = [pooled_refined]
+
+            prev_box = prev_box.to(device=x.device, dtype=x.dtype).clamp(0.0, 1.0)
+            if self.residual_box_use_prev_box:
+                residual_inputs.append(prev_box)
+
+            prev_state_feat = self._prepare_prev_state(prev_state, pooled_refined)
+            if self.residual_box_use_prev_state:
+                residual_inputs.append(prev_state_feat)
+
+            residual_feat = torch.cat(residual_inputs, dim=-1)
+            residual_feat = self.residual_fuse(residual_feat)
+
+            delta_box = self.delta_box_head(residual_feat)  # [-1,1]
+            delta_box = delta_box * self.residual_box_delta_scale
+
+            pred_boxes = prev_box + delta_box
+            pred_boxes = pred_boxes.clamp(0.0, 1.0)
+        else:
+            pred_boxes = self.bbox_head(pooled_refined)   # [B,4], sigmoid
+
+            delta_box = None
+            prev_state_feat = None
 
         if return_aux:
             aux: Dict[str, torch.Tensor] = {
@@ -300,6 +397,14 @@ class BoxHead(nn.Module):
                 "pooled": pooled,                      # [B, C]
                 "pooled_refined": pooled_refined,      # [B, C]
             }
+            if self.use_residual_box_head:
+                aux["used_residual_box_head"] = torch.ones((), device=x.device, dtype=x.dtype)
+                if prev_box is not None:
+                    aux["prev_box"] = prev_box
+                if delta_box is not None:
+                    aux["delta_box"] = delta_box
+                if prev_state_feat is not None:
+                    aux["prev_state_feat"] = prev_state_feat
             return pred_boxes, pred_scores, aux
 
         return pred_boxes, pred_scores
@@ -308,7 +413,12 @@ class BoxHead(nn.Module):
         return (
             f"dim={self.dim}, hidden_dim={self.hidden_dim}, "
             f"num_layers={self.num_layers}, center_prior_strength={self.center_prior_strength}, "
-            f"pooled_max_ratio={self.pooled_max_ratio}, score_sigmoid={self.score_sigmoid}"
+            f"pooled_max_ratio={self.pooled_max_ratio}, score_sigmoid={self.score_sigmoid}, "
+            f"use_residual_box_head={self.use_residual_box_head}, "
+            f"residual_box_hidden_dim={self.residual_box_hidden_dim}, "
+            f"residual_box_use_prev_box={self.residual_box_use_prev_box}, "
+            f"residual_box_use_prev_state={self.residual_box_use_prev_state}, "
+            f"residual_box_delta_scale={self.residual_box_delta_scale}"
         )
 
 
@@ -322,6 +432,11 @@ def build_box_head_from_config(cfg) -> BoxHead:
         center_prior_strength=getattr(cfg.model, "center_prior_strength", 1.0),
         pooled_max_ratio=getattr(cfg.model, "pooled_max_ratio", 0.5),
         score_sigmoid=False,  # keep logits for BCEWithLogitsLoss
+        use_residual_box_head=bool(getattr(cfg.model, "use_residual_box_head", False)),
+        residual_box_hidden_dim=int(getattr(cfg.model, "residual_box_hidden_dim", 128)),
+        residual_box_use_prev_box=bool(getattr(cfg.model, "residual_box_use_prev_box", True)),
+        residual_box_use_prev_state=bool(getattr(cfg.model, "residual_box_use_prev_state", True)),
+        residual_box_delta_scale=float(getattr(cfg.model, "residual_box_delta_scale", 1.0)),
     )
 
 
@@ -339,11 +454,21 @@ if __name__ == "__main__":
     model = build_box_head_from_config(cfg)
 
     x = torch.randn(2, 256, cfg.model.embed_dim)
+    prev_box = torch.rand(2, 4)
+    prev_state = torch.randn(2, cfg.model.embed_dim)
 
-    pred_boxes, pred_scores, aux = model(x, search_grid=(16, 16), return_aux=True)
+    pred_boxes, pred_scores, aux = model(
+        x,
+        search_grid=(16, 16),
+        prev_box=prev_box,
+        prev_state=prev_state,
+        return_aux=True,
+    )
 
     print("=== BoxHead Test ===")
     print("input x           :", x.shape)
+    print("prev_box          :", prev_box.shape)
+    print("prev_state        :", prev_state.shape)
     print("pred_boxes        :", pred_boxes.shape)
     print("pred_scores       :", pred_scores.shape)
     print("token_logits_raw  :", aux["token_logits_raw"].shape)
@@ -352,4 +477,6 @@ if __name__ == "__main__":
     print("token_weights     :", aux["token_weights"].shape)
     print("pooled            :", aux["pooled"].shape)
     print("pooled_refined    :", aux["pooled_refined"].shape)
+    if "delta_box" in aux:
+        print("delta_box         :", aux["delta_box"].shape)
     print("boxes min/max     :", pred_boxes.min().item(), pred_boxes.max().item())

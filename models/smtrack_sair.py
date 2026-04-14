@@ -140,10 +140,15 @@ class SMTrackSAIR(nn.Module):
         if not isinstance(temporal_ref, torch.Tensor):
             return None
 
-        if temporal_ref.shape != fallback_x.shape:
-            return None
+        # Allow [B, N, C]
+        if temporal_ref.dim() == 3 and temporal_ref.shape[0] == fallback_x.shape[0]:
+            return temporal_ref
 
-        return temporal_ref
+        # Allow [B, C]
+        if temporal_ref.dim() == 2 and temporal_ref.shape[0] == fallback_x.shape[0]:
+            return temporal_ref
+
+        return None
 
     def _fuse_template_tokens(
         self,
@@ -247,6 +252,7 @@ class SMTrackSAIR(nn.Module):
         template: torch.Tensor,
         search: torch.Tensor,
         h_prev_list: TensorOrNoneList = None,
+        prev_box: Optional[torch.Tensor] = None,
         return_aux: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -256,6 +262,8 @@ class SMTrackSAIR(nn.Module):
             [B,C,H,W] or [B,Tt,C,H,W]
         search:
             [B,C,H,W]
+        prev_box:
+            optional [B,4] normalized cxcywh
         """
         self._validate_template_input(template)
         self._validate_single_search(search)
@@ -291,7 +299,7 @@ class SMTrackSAIR(nn.Module):
         )
 
         # --------------------------------------------------
-        # temporal reference for SA-ASSM
+        # temporal reference for SA-ASSM / residual box head
         # --------------------------------------------------
         temporal_ref = self._extract_temporal_ref(
             h_prev_list=h_prev_list,
@@ -331,6 +339,8 @@ class SMTrackSAIR(nn.Module):
         pred_boxes, pred_scores, box_aux = self.box_head(
             air_out,
             search_grid=search_grid,
+            prev_box=prev_box,
+            prev_state=temporal_ref,
             return_aux=True,
         )
 
@@ -352,6 +362,7 @@ class SMTrackSAIR(nn.Module):
                     "template_grid": template_grid,
                     "search_grid": search_grid,
                     "temporal_ref": temporal_ref,
+                    "prev_box": prev_box,
                     "tgsn_aux": tgsn_aux,
                     "backbone_aux": backbone_aux,
                     "sa_assm_aux": sa_assm_aux,
@@ -367,6 +378,7 @@ class SMTrackSAIR(nn.Module):
         template: torch.Tensor,
         search_seq: torch.Tensor,
         h_prev_list: TensorOrNoneList = None,
+        prev_box: Optional[torch.Tensor] = None,
         return_aux: bool = False,
         detach_between_steps: bool = False,
     ) -> Dict[str, Any]:
@@ -378,6 +390,9 @@ class SMTrackSAIR(nn.Module):
 
         search_seq:
             [B,Ts,C,H,W]
+
+        prev_box:
+            optional initial previous box [B,4]
 
         Returns:
             {
@@ -403,6 +418,7 @@ class SMTrackSAIR(nn.Module):
         pred_scores_list: List[torch.Tensor] = []
 
         state_list = h_prev_list
+        prev_box_step = prev_box
 
         for t in range(Ts):
             search_t = search_seq[:, t]  # [B,C,H,W]
@@ -411,12 +427,14 @@ class SMTrackSAIR(nn.Module):
                 template=template,
                 search=search_t,
                 h_prev_list=state_list,
+                prev_box=prev_box_step,
                 return_aux=return_aux,
             )
 
             pred_boxes_list.append(out_t["pred_boxes"])
             pred_scores_list.append(out_t["pred_scores"])
             state_list = out_t["h_next_list"]
+            prev_box_step = out_t["pred_boxes"].detach()
 
             if detach_between_steps and state_list is not None:
                 detached = []
@@ -480,12 +498,14 @@ if __name__ == "__main__":
         cfg.model.search_size,
         cfg.model.search_size,
     )
+    prev_box = torch.rand(2, 4)
 
-    out1 = model(template, search, h_prev_list=None, return_aux=True)
+    out1 = model(template, search, h_prev_list=None, prev_box=prev_box, return_aux=True)
 
     print("=== SMTrack-SAIR Test: Case 1 (single template, no prev state) ===")
     print("template input       :", template.shape)
     print("search input         :", search.shape)
+    print("prev_box input       :", prev_box.shape)
     print("template tokens      :", out1["template_tokens"].shape)
     print("search tokens        :", out1["search_tokens"].shape)
     print("search refined       :", out1["search_tokens_refined"].shape)
@@ -499,7 +519,7 @@ if __name__ == "__main__":
     print("temporal_ref         :", None if out1["temporal_ref"] is None else out1["temporal_ref"].shape)
     print("num hidden states    :", len(out1["h_next_list"]))
 
-    out2 = model(template, search, h_prev_list=out1["h_next_list"], return_aux=True)
+    out2 = model(template, search, h_prev_list=out1["h_next_list"], prev_box=out1["pred_boxes"].detach(), return_aux=True)
 
     print("\n=== SMTrack-SAIR Test: Case 2 (reuse prev state) ===")
     print("pred_boxes           :", out2["pred_boxes"].shape)
@@ -518,7 +538,7 @@ if __name__ == "__main__":
         cfg.model.template_size,
     )
 
-    out3 = model(multi_template, search, h_prev_list=None, return_aux=True)
+    out3 = model(multi_template, search, h_prev_list=None, prev_box=prev_box, return_aux=True)
 
     print("\n=== SMTrack-SAIR Test: Case 3 (multi-template) ===")
     print("multi template input :", multi_template.shape)
@@ -544,6 +564,7 @@ if __name__ == "__main__":
         template=multi_template,
         search_seq=search_seq,
         h_prev_list=None,
+        prev_box=prev_box,
         return_aux=False,
         detach_between_steps=False,
     )

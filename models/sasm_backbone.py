@@ -5,7 +5,7 @@ import sys
 import os
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -46,6 +46,12 @@ class SASMBackbone(nn.Module):
         drop: float = 0.0,
         use_layernorm: bool = True,
         out_norm: bool = True,
+        use_state_reliability: bool = False,
+        reliability_hidden_dim: int = 128,
+        reliability_use_sigmoid: bool = True,
+        use_state_correction: bool = False,
+        state_correction_hidden_dim: int = 128,
+        state_correction_scale: float = 0.1,
     ) -> None:
         super().__init__()
 
@@ -63,6 +69,13 @@ class SASMBackbone(nn.Module):
         self.depth = depth
         self.mlp_ratio = mlp_ratio
 
+        self.use_state_reliability = bool(use_state_reliability)
+        self.reliability_hidden_dim = int(reliability_hidden_dim)
+        self.reliability_use_sigmoid = bool(reliability_use_sigmoid)
+        self.use_state_correction = bool(use_state_correction)
+        self.state_correction_hidden_dim = int(state_correction_hidden_dim)
+        self.state_correction_scale = float(state_correction_scale)
+
         self.blocks = nn.ModuleList([
             SASMBlock(
                 dim=dim,
@@ -71,6 +84,12 @@ class SASMBackbone(nn.Module):
                 act_layer=act_layer,
                 drop=drop,
                 use_layernorm=use_layernorm,
+                use_state_reliability=use_state_reliability,
+                reliability_hidden_dim=reliability_hidden_dim,
+                reliability_use_sigmoid=reliability_use_sigmoid,
+                use_state_correction=use_state_correction,
+                state_correction_hidden_dim=state_correction_hidden_dim,
+                state_correction_scale=state_correction_scale,
             )
             for _ in range(depth)
         ])
@@ -194,6 +213,12 @@ class SASMBackbone(nn.Module):
         block_outputs: List[torch.Tensor] = []
         block_aux_list: List[Dict[str, torch.Tensor]] = []
 
+        # diagnostics
+        reliability_list: List[torch.Tensor] = []
+        delta_h_list: List[torch.Tensor] = []
+        delta_norm_list: List[torch.Tensor] = []
+        h_raw_list: List[torch.Tensor] = []
+
         y = x
         for i, block in enumerate(self.blocks):
             y, h_next, block_aux = block(
@@ -207,13 +232,36 @@ class SASMBackbone(nn.Module):
             if return_aux:
                 block_aux_list.append(block_aux)
 
+                if "reliability" in block_aux:
+                    reliability_list.append(block_aux["reliability"])
+                if "delta_h" in block_aux:
+                    delta_h_list.append(block_aux["delta_h"])
+                if "delta_norm" in block_aux:
+                    delta_norm_list.append(block_aux["delta_norm"])
+                if "h_raw" in block_aux:
+                    h_raw_list.append(block_aux["h_raw"])
+
         y = self.out_norm(y)
 
         if return_aux:
             aux = {
                 "block_outputs": block_outputs,
                 "block_aux_list": block_aux_list,
+                "reliability_list": reliability_list,
+                "delta_h_list": delta_h_list,
+                "delta_norm_list": delta_norm_list,
+                "h_raw_list": h_raw_list,
             }
+
+            if len(reliability_list) > 0:
+                aux["reliability_mean_per_block"] = [
+                    r.detach().mean() for r in reliability_list
+                ]
+            if len(delta_norm_list) > 0:
+                aux["delta_norm_mean_per_block"] = [
+                    d.detach().mean() for d in delta_norm_list
+                ]
+
             return y, h_next_list, aux
 
         return y, h_next_list
@@ -221,7 +269,10 @@ class SASMBackbone(nn.Module):
     def extra_repr(self) -> str:
         return (
             f"dim={self.dim}, hidden_dim={self.hidden_dim}, "
-            f"depth={self.depth}, mlp_ratio={self.mlp_ratio}"
+            f"depth={self.depth}, mlp_ratio={self.mlp_ratio}, "
+            f"use_state_reliability={self.use_state_reliability}, "
+            f"use_state_correction={self.use_state_correction}, "
+            f"state_correction_scale={self.state_correction_scale}"
         )
 
 
@@ -235,6 +286,12 @@ def build_sasm_backbone_from_config(cfg) -> SASMBackbone:
         drop=cfg.model.drop_rate,
         use_layernorm=True,
         out_norm=True,
+        use_state_reliability=bool(getattr(cfg.model, "use_state_reliability", False)),
+        reliability_hidden_dim=int(getattr(cfg.model, "reliability_hidden_dim", 128)),
+        reliability_use_sigmoid=bool(getattr(cfg.model, "reliability_use_sigmoid", True)),
+        use_state_correction=bool(getattr(cfg.model, "use_state_correction", False)),
+        state_correction_hidden_dim=int(getattr(cfg.model, "state_correction_hidden_dim", 128)),
+        state_correction_scale=float(getattr(cfg.model, "state_correction_scale", 0.1)),
     )
 
 
@@ -265,6 +322,9 @@ if __name__ == "__main__":
     print("num block out   :", len(aux1["block_outputs"]))
     print("block out[0]    :", aux1["block_outputs"][0].shape)
     print("block out[-1]   :", aux1["block_outputs"][-1].shape)
+    print("num reliab      :", len(aux1["reliability_list"]))
+    print("num delta_h     :", len(aux1["delta_h_list"]))
+    print("num delta_norm  :", len(aux1["delta_norm_list"]))
 
     # case 2: with previous states
     y2, h_list2, aux2 = model(x, h_prev_list=h_list1, return_aux=True)
@@ -278,6 +338,19 @@ if __name__ == "__main__":
     print("num block out   :", len(aux2["block_outputs"]))
     print("block out[0]    :", aux2["block_outputs"][0].shape)
     print("block out[-1]   :", aux2["block_outputs"][-1].shape)
+    print("num reliab      :", len(aux2["reliability_list"]))
+    print("num delta_h     :", len(aux2["delta_h_list"]))
+    print("num delta_norm  :", len(aux2["delta_norm_list"]))
+    if "reliability_mean_per_block" in aux2:
+        print(
+            "reliability mean:",
+            [float(x.item()) for x in aux2["reliability_mean_per_block"]],
+        )
+    if "delta_norm_mean_per_block" in aux2:
+        print(
+            "delta norm mean :",
+            [float(x.item()) for x in aux2["delta_norm_mean_per_block"]],
+        )
 
     # explicit zero-init test
     h0 = model.init_state_list(

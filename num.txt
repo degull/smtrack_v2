@@ -1,0 +1,22 @@
+실험A
+teacher_force_prob: float = 0.5
+train_template_update_interval: int = 2
+search_noise_prob: float = 0.3
+
+
+실험B
+teacher_force_prob: float = 0.3
+train_template_update_interval: int = 2
+search_noise_prob: float = 0.3
+
+
+실험C
+teacher_force_prob: float = 0.3
+train_template_update_interval: int = 3
+search_noise_prob: float = 0.3xvc
+
+
+실험C
+teacher_force_prob: float = 0.3
+train_template_update_interval: int = 3
+search_noise_prob: float = 0.4

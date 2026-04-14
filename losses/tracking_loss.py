@@ -33,8 +33,8 @@ class TrackingLoss(nn.Module):
 
     Loss terms:
         - cls:      BCEWithLogits(pred_scores, target_scores)
-        - score:    L1(sigmoid(pred_scores), target_scores)
-        - l1:       L1(pred_boxes, target_boxes)
+        - score:    L1(sigmoid(pred_scores), target_scores) or optional disabled
+        - l1/huber: regression loss between pred_boxes and target_boxes
         - giou:     1 - matched GIoU
 
     Final:
@@ -47,6 +47,7 @@ class TrackingLoss(nn.Module):
     Notes:
         - target_scores should ideally be IoU-quality targets from train.py
         - if target_scores is None, default is all-ones
+        - temporal loss is handled in train.py, not here
     """
 
     def __init__(
@@ -57,17 +58,28 @@ class TrackingLoss(nn.Module):
         giou_loss_weight: float = 2.0,
         cls_pos_weight: Optional[float] = None,
         reduction: str = "mean",
+        use_score_reg_loss: bool = True,
+        box_loss_type: str = "l1",  # l1 | smooth_l1
+        smooth_l1_beta: float = 0.05,
+        clamp_boxes_to_unit: bool = True,
     ) -> None:
         super().__init__()
 
         if reduction not in ("mean", "sum", "none"):
             raise ValueError(f"Unsupported reduction: {reduction}")
+        if box_loss_type not in ("l1", "smooth_l1"):
+            raise ValueError(f"Unsupported box_loss_type: {box_loss_type}")
 
         self.cls_loss_weight = float(cls_loss_weight)
         self.score_loss_weight = float(score_loss_weight)
         self.l1_loss_weight = float(l1_loss_weight)
         self.giou_loss_weight = float(giou_loss_weight)
         self.reduction = reduction
+
+        self.use_score_reg_loss = bool(use_score_reg_loss)
+        self.box_loss_type = str(box_loss_type)
+        self.smooth_l1_beta = float(smooth_l1_beta)
+        self.clamp_boxes_to_unit = bool(clamp_boxes_to_unit)
 
         if cls_pos_weight is not None:
             pos_weight = torch.tensor([float(cls_pos_weight)], dtype=torch.float32)
@@ -78,6 +90,9 @@ class TrackingLoss(nn.Module):
         else:
             self.cls_loss_fn = nn.BCEWithLogitsLoss(reduction=reduction)
 
+    # -----------------------------------------------------
+    # helpers
+    # -----------------------------------------------------
     def _prepare_target_scores(
         self,
         pred_scores: torch.Tensor,
@@ -104,6 +119,20 @@ class TrackingLoss(nn.Module):
 
         return target_scores.to(dtype=pred_scores.dtype, device=pred_scores.device).clamp(0.0, 1.0)
 
+    def _prepare_boxes(
+        self,
+        pred_boxes: torch.Tensor,
+        target_boxes: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pred_boxes = pred_boxes.to(dtype=target_boxes.dtype, device=target_boxes.device)
+        target_boxes = target_boxes.to(dtype=pred_boxes.dtype, device=pred_boxes.device)
+
+        if self.clamp_boxes_to_unit:
+            pred_boxes = pred_boxes.clamp(0.0, 1.0)
+            target_boxes = target_boxes.clamp(0.0, 1.0)
+
+        return pred_boxes, target_boxes
+
     def _compute_cls_loss(
         self,
         pred_scores: torch.Tensor,
@@ -116,27 +145,29 @@ class TrackingLoss(nn.Module):
         pred_scores: torch.Tensor,
         target_scores: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Direct quality regression loss on sigmoid(pred_scores).
-        """
         pred_quality = pred_scores.sigmoid()
         return F.l1_loss(pred_quality, target_scores, reduction=self.reduction)
 
-    def _compute_l1_loss(
+    def _compute_box_reg_loss(
         self,
         pred_boxes: torch.Tensor,
         target_boxes: torch.Tensor,
     ) -> torch.Tensor:
-        return F.l1_loss(pred_boxes, target_boxes, reduction=self.reduction)
+        if self.box_loss_type == "l1":
+            return F.l1_loss(pred_boxes, target_boxes, reduction=self.reduction)
+
+        return F.smooth_l1_loss(
+            pred_boxes,
+            target_boxes,
+            reduction=self.reduction,
+            beta=self.smooth_l1_beta,
+        )
 
     def _compute_giou_loss(
         self,
         pred_boxes: torch.Tensor,
         target_boxes: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        pred_boxes / target_boxes are normalized cxcywh [B,4]
-        """
         pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
         target_xyxy = box_cxcywh_to_xyxy(target_boxes)
 
@@ -162,6 +193,9 @@ class TrackingLoss(nn.Module):
         iou = matched_box_iou(pred_xyxy, target_xyxy)
         return iou
 
+    # -----------------------------------------------------
+    # forward
+    # -----------------------------------------------------
     def forward(
         self,
         pred_boxes: torch.Tensor,
@@ -202,18 +236,30 @@ class TrackingLoss(nn.Module):
                 f"target_boxes={list(target_boxes.shape)}"
             )
 
-        target_boxes = target_boxes.to(dtype=pred_boxes.dtype, device=pred_boxes.device)
+        if not torch.isfinite(pred_boxes).all():
+            raise ValueError("pred_boxes contains non-finite values")
+        if not torch.isfinite(pred_scores).all():
+            raise ValueError("pred_scores contains non-finite values")
+        if not torch.isfinite(target_boxes).all():
+            raise ValueError("target_boxes contains non-finite values")
+
         target_scores = self._prepare_target_scores(pred_scores, target_scores)
+        pred_boxes, target_boxes = self._prepare_boxes(pred_boxes, target_boxes)
 
         cls_loss = self._compute_cls_loss(pred_scores, target_scores)
-        score_loss = self._compute_score_reg_loss(pred_scores, target_scores)
-        l1_loss = self._compute_l1_loss(pred_boxes, target_boxes)
+
+        if self.use_score_reg_loss:
+            score_loss = self._compute_score_reg_loss(pred_scores, target_scores)
+        else:
+            score_loss = pred_scores.new_zeros(())
+
+        box_reg_loss = self._compute_box_reg_loss(pred_boxes, target_boxes)
         giou_loss = self._compute_giou_loss(pred_boxes, target_boxes)
 
         total_loss = (
             self.cls_loss_weight * cls_loss
             + self.score_loss_weight * score_loss
-            + self.l1_loss_weight * l1_loss
+            + self.l1_loss_weight * box_reg_loss
             + self.giou_loss_weight * giou_loss
         )
 
@@ -225,7 +271,7 @@ class TrackingLoss(nn.Module):
                     "loss_total": total_loss.detach(),
                     "loss_cls": cls_loss.detach(),
                     "loss_score": score_loss.detach(),
-                    "loss_l1": l1_loss.detach(),
+                    "loss_l1": box_reg_loss.detach(),
                     "loss_giou": giou_loss.detach(),
                     "pred_quality_mean": pred_quality.mean().detach(),
                     "target_score_mean": target_scores.mean().detach(),
@@ -238,12 +284,16 @@ class TrackingLoss(nn.Module):
 
 def build_tracking_loss_from_config(cfg) -> TrackingLoss:
     return TrackingLoss(
-        cls_loss_weight=cfg.train.cls_loss_weight,
-        score_loss_weight=getattr(cfg.train, "score_loss_weight", 2.0),
-        l1_loss_weight=cfg.train.l1_loss_weight,
-        giou_loss_weight=cfg.train.giou_loss_weight,
+        cls_loss_weight=float(getattr(cfg.train, "cls_loss_weight", 1.0)),
+        score_loss_weight=float(getattr(cfg.train, "score_loss_weight", 2.0)),
+        l1_loss_weight=float(getattr(cfg.train, "l1_loss_weight", 5.0)),
+        giou_loss_weight=float(getattr(cfg.train, "giou_loss_weight", 2.0)),
         cls_pos_weight=None,
         reduction="mean",
+        use_score_reg_loss=bool(getattr(cfg.train, "use_score_reg_loss", True)),
+        box_loss_type=str(getattr(cfg.train, "box_loss_type", "l1")),
+        smooth_l1_beta=float(getattr(cfg.train, "smooth_l1_beta", 0.05)),
+        clamp_boxes_to_unit=bool(getattr(cfg.train, "clamp_boxes_to_unit", True)),
     )
 
 
