@@ -1,4 +1,5 @@
-from __future__ import annotations
+# 4/14 ver1
+""" from __future__ import annotations
 
 import argparse
 import json
@@ -915,6 +916,390 @@ def main():
         fps=args.fps,
         save_video=(not args.no_video),
         override=override,
+    )
+
+    print("\nInference completed.")
+    for k, v in result.items():
+        print(f"{k}: {v}")
+
+
+if __name__ == "__main__":
+    main() """
+
+# python e:/SMTrack_v2/tools/infer.py --sequence_dir E:/SMTrack_v2/data/GOT10K/train/GOT-10k_Train_000005
+
+
+# ver2 train&infer 1:1 matching
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image, ImageDraw
+
+ROOT = os.path.dirname(os.path.dirname(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from configs.default import get_config
+from models.smtrack_sair import build_smtrack_sair_from_config
+from tools.tracking_step import (
+    ensure_pil_rgb,
+    preprocess_crop_to_model_tensor,
+    sample_target,
+    tracking_step,
+    xywh_to_xyxy_np,
+    get_tracking_policy_params,
+)
+from utils.bbox_ops import box_xywh_to_xyxy, matched_box_iou
+from utils.misc import ensure_dir, get_device
+
+
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
+
+
+def open_image_rgb(path: str) -> Image.Image:
+    return Image.open(path).convert("RGB")
+
+
+def list_image_files(seq_dir: str) -> List[str]:
+    files = []
+    for name in sorted(os.listdir(seq_dir)):
+        if name.lower().endswith(IMG_EXTS):
+            files.append(os.path.join(seq_dir, name))
+    return files
+
+
+def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
+    if not os.path.isfile(gt_path):
+        return None
+
+    boxes = []
+    with open(gt_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            line = line.replace("\t", ",").replace(" ", ",")
+            parts = [p for p in line.split(",") if p != ""]
+            if len(parts) < 4:
+                continue
+            x, y, w, h = map(float, parts[:4])
+            boxes.append([x, y, w, h])
+
+    if len(boxes) == 0:
+        return None
+    return np.array(boxes, dtype=np.float32)
+
+
+def save_video_from_frames(frame_paths: List[str], save_path: str, fps: int = 15) -> None:
+    if len(frame_paths) == 0:
+        return
+
+    first = cv2.imread(frame_paths[0])
+    if first is None:
+        return
+
+    h, w = first.shape[:2]
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(save_path, fourcc, fps, (w, h))
+
+    for p in frame_paths:
+        frame = cv2.imread(p)
+        if frame is None:
+            continue
+        if frame.shape[:2] != (h, w):
+            frame = cv2.resize(frame, (w, h))
+        writer.write(frame)
+
+    writer.release()
+
+
+def draw_frame_result(
+    image: Image.Image,
+    pred_box_xywh: np.ndarray,
+    gt_box_xywh: Optional[np.ndarray],
+    frame_id: int,
+    score: float,
+    save_path: str,
+    update_alpha: float,
+    reason: str,
+) -> None:
+    image = ensure_pil_rgb(image)
+    draw = ImageDraw.Draw(image)
+
+    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
+    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
+
+    if gt_box_xywh is not None:
+        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
+        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
+
+        pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
+        gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
+        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
+        text = f"Frame {frame_id:04d} | Score={score:.3f} | IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
+    else:
+        text = f"Frame {frame_id:04d} | Score={score:.3f} | alpha={update_alpha:.3f} | {reason}"
+
+    draw.text((5, 5), text, fill=(255, 255, 0))
+    image.save(save_path)
+
+
+class InferenceTracker:
+    def __init__(self, model, cfg, device: torch.device) -> None:
+        self.model = model
+        self.cfg = cfg
+        self.device = device
+
+        self.template_memory: List[torch.Tensor] = []
+        self.h_prev_list = None
+        self.current_box_xywh: Optional[np.ndarray] = None
+        self.reject_streak = 0
+        self.accept_streak = 0
+
+    def make_template_tensor(self) -> torch.Tensor:
+        if len(self.template_memory) == 0:
+            raise RuntimeError("template_memory is empty")
+        if len(self.template_memory) == 1:
+            return self.template_memory[0]
+        return torch.stack(self.template_memory, dim=1)
+
+    def set_initial_template(self, template_tensor: torch.Tensor) -> None:
+        max_templates = int(self.cfg.data.num_templates)
+        self.template_memory = [template_tensor.clone() for _ in range(max_templates)]
+
+    def update_template_memory(self, new_template: torch.Tensor) -> None:
+        max_templates = int(self.cfg.data.num_templates)
+        self.template_memory.append(new_template)
+        if len(self.template_memory) > max_templates:
+            self.template_memory = self.template_memory[-max_templates:]
+
+
+@torch.no_grad()
+def run_sequence_inference(
+    model,
+    cfg,
+    seq_dir: str,
+    checkpoint_path: str,
+    save_dir: str,
+    device: torch.device,
+    fps: int = 15,
+    save_video: bool = True,
+):
+    ensure_dir(save_dir)
+    frame_vis_dir = os.path.join(save_dir, "frames")
+    ensure_dir(frame_vis_dir)
+
+    image_paths = list_image_files(seq_dir)
+    if len(image_paths) == 0:
+        raise RuntimeError(f"No image files found in {seq_dir}")
+
+    gt_path = os.path.join(seq_dir, "groundtruth.txt")
+    gt_boxes = load_gt_boxes(gt_path)
+    if gt_boxes is None or len(gt_boxes) == 0:
+        raise RuntimeError("groundtruth.txt is required for initializing the first box.")
+
+    ckpt = torch.load(checkpoint_path, map_location=device)
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        model.load_state_dict(ckpt["model"], strict=True)
+        loaded_epoch = ckpt.get("epoch", None)
+    else:
+        model.load_state_dict(ckpt, strict=True)
+        loaded_epoch = None
+
+    model.eval()
+    tracker = InferenceTracker(model=model, cfg=cfg, device=device)
+    params = get_tracking_policy_params(cfg)
+
+    mean = tuple(cfg.data.mean)
+    std = tuple(cfg.data.std)
+
+    first_img = open_image_rgb(image_paths[0])
+    first_box = gt_boxes[0].copy()
+
+    template_crop, _ = sample_target(
+        first_img,
+        first_box,
+        search_area_factor=cfg.data.template_factor,
+        output_size=cfg.model.template_size,
+    )
+    template_t = preprocess_crop_to_model_tensor(template_crop, mean, std, device=device)
+
+    tracker.set_initial_template(template_t)
+    tracker.current_box_xywh = first_box.copy()
+
+    pred_boxes_all: List[np.ndarray] = [tracker.current_box_xywh.copy()]
+    vis_paths: List[str] = []
+    debug_records: List[Dict[str, Any]] = []
+
+    first_vis_path = os.path.join(frame_vis_dir, "00000001.jpg")
+    draw_frame_result(
+        image=first_img.copy(),
+        pred_box_xywh=tracker.current_box_xywh,
+        gt_box_xywh=gt_boxes[0],
+        frame_id=1,
+        score=1.0,
+        save_path=first_vis_path,
+        update_alpha=1.0,
+        reason="init_gt",
+    )
+    vis_paths.append(first_vis_path)
+
+    for idx in range(1, len(image_paths)):
+        img = open_image_rgb(image_paths[idx])
+
+        template_input_t = tracker.make_template_tensor().to(device)
+
+        step_result = tracking_step(
+            model=model,
+            template_input_t=template_input_t,
+            image=img,
+            current_box_xywh=tracker.current_box_xywh,
+            h_prev_list=tracker.h_prev_list,
+            cfg=cfg,
+            device=device,
+            reject_streak=tracker.reject_streak,
+            accept_streak=tracker.accept_streak,
+        )
+
+        tracker.current_box_xywh = step_result.final_box_xywh.copy()
+        tracker.h_prev_list = step_result.h_prev_list_next
+        tracker.reject_streak = step_result.reject_streak_next
+        tracker.accept_streak = step_result.accept_streak_next
+
+        pred_boxes_all.append(tracker.current_box_xywh.copy())
+
+        if (
+            step_result.pred_score >= params.template_update_score_threshold
+            and tracker.reject_streak == 0
+            and params.template_update_interval > 0
+            and (idx % params.template_update_interval) == 0
+        ):
+            new_template_crop, _ = sample_target(
+                img,
+                tracker.current_box_xywh,
+                search_area_factor=cfg.data.template_factor,
+                output_size=cfg.model.template_size,
+            )
+            new_template_t = preprocess_crop_to_model_tensor(new_template_crop, mean, std, device=device)
+            tracker.update_template_memory(new_template_t)
+
+        gt_box = gt_boxes[idx] if idx < len(gt_boxes) else None
+        vis_path = os.path.join(frame_vis_dir, f"{idx + 1:08d}.jpg")
+        draw_frame_result(
+            image=img.copy(),
+            pred_box_xywh=tracker.current_box_xywh,
+            gt_box_xywh=gt_box,
+            frame_id=idx + 1,
+            score=step_result.pred_score,
+            save_path=vis_path,
+            update_alpha=step_result.update_alpha,
+            reason=step_result.reason,
+        )
+        vis_paths.append(vis_path)
+
+        debug_records.append({
+            "frame_id": idx + 1,
+            "score": float(step_result.pred_score),
+            "reason": step_result.reason,
+            "update_alpha": float(step_result.update_alpha),
+            "prev_box_crop_norm": step_result.prev_box_crop_norm.tolist(),
+            "raw_pred_box_xywh": step_result.raw_pred_box_xywh.tolist(),
+            "candidate_box_xywh": step_result.candidate_box_xywh.tolist(),
+            "final_box_xywh": step_result.final_box_xywh.tolist(),
+            "crop_info": step_result.crop_info,
+            "reject_streak": int(tracker.reject_streak),
+            "accept_streak": int(tracker.accept_streak),
+        })
+
+        print(
+            f"[Infer] Frame {idx+1:04d}/{len(image_paths):04d} | "
+            f"Score {step_result.pred_score:.4f} | "
+            f"Alpha {step_result.update_alpha:.3f} | "
+            f"Reason {step_result.reason} | "
+            f"RejectStreak {tracker.reject_streak}"
+        )
+
+    result_txt = os.path.join(save_dir, "pred_bboxes.txt")
+    with open(result_txt, "w", encoding="utf-8") as f:
+        for box in pred_boxes_all:
+            f.write(",".join([f"{float(v):.4f}" for v in box.tolist()]) + "\n")
+
+    result = {
+        "sequence_dir": seq_dir,
+        "checkpoint": checkpoint_path,
+        "loaded_epoch": loaded_epoch,
+        "num_frames": len(image_paths),
+        "result_txt": result_txt,
+    }
+
+    if gt_boxes is not None and len(gt_boxes) == len(pred_boxes_all):
+        pred_t = torch.tensor(np.stack(pred_boxes_all), dtype=torch.float32)
+        gt_t = torch.tensor(gt_boxes, dtype=torch.float32)
+        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))
+        result["mean_iou"] = float(iou.mean().item())
+        print(f"[Infer] Mean IoU: {result['mean_iou']:.4f}")
+
+    if save_video:
+        video_path = os.path.join(save_dir, "tracking_result.mp4")
+        save_video_from_frames(vis_paths, video_path, fps=fps)
+        result["video_path"] = video_path
+
+    with open(os.path.join(save_dir, "infer_result.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+    with open(os.path.join(save_dir, "infer_debug.json"), "w", encoding="utf-8") as f:
+        json.dump(debug_records, f, indent=2)
+
+    return result
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", type=str, default="", help="checkpoint path")
+    parser.add_argument("--sequence_dir", type=str, required=True, help="GOT-10K style sequence directory")
+    parser.add_argument("--output_subdir", type=str, default="infer", help="subdir under experiment dir")
+    parser.add_argument("--fps", type=int, default=15, help="saved video fps")
+    parser.add_argument("--no_video", action="store_true", help="disable mp4 saving")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    cfg = get_config()
+    device = get_device()
+
+    exp_dir = os.path.join(cfg.train.output_dir, cfg.train.exp_name)
+    out_dir = os.path.join(
+        exp_dir,
+        args.output_subdir,
+        os.path.basename(os.path.normpath(args.sequence_dir)),
+    )
+    ensure_dir(out_dir)
+
+    checkpoint_path = args.checkpoint.strip()
+    if checkpoint_path == "":
+        checkpoint_path = os.path.join(exp_dir, "checkpoints", "best_online.pth")
+        if not os.path.isfile(checkpoint_path):
+            checkpoint_path = os.path.join(exp_dir, "checkpoints", "best.pth")
+
+    model = build_smtrack_sair_from_config(cfg).to(device)
+
+    result = run_sequence_inference(
+        model=model,
+        cfg=cfg,
+        seq_dir=args.sequence_dir,
+        checkpoint_path=checkpoint_path,
+        save_dir=out_dir,
+        device=device,
+        fps=args.fps,
+        save_video=(not args.no_video),
     )
 
     print("\nInference completed.")
