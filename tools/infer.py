@@ -1026,7 +1026,8 @@ def draw_frame_result(
     pred_box_xywh: np.ndarray,
     gt_box_xywh: Optional[np.ndarray],
     frame_id: int,
-    score: float,
+    score_raw: float,
+    final_conf: float,
     save_path: str,
     update_alpha: float,
     reason: str,
@@ -1044,9 +1045,15 @@ def draw_frame_result(
         pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
         gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
         iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
-        text = f"Frame {frame_id:04d} | Score={score:.3f} | IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+            f"IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
+        )
     else:
-        text = f"Frame {frame_id:04d} | Score={score:.3f} | alpha={update_alpha:.3f} | {reason}"
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+            f"alpha={update_alpha:.3f} | {reason}"
+        )
 
     draw.text((5, 5), text, fill=(255, 255, 0))
     image.save(save_path)
@@ -1145,7 +1152,8 @@ def run_sequence_inference(
         pred_box_xywh=tracker.current_box_xywh,
         gt_box_xywh=gt_boxes[0],
         frame_id=1,
-        score=1.0,
+        score_raw=1.0,
+        final_conf=1.0,
         save_path=first_vis_path,
         update_alpha=1.0,
         reason="init_gt",
@@ -1198,7 +1206,8 @@ def run_sequence_inference(
             pred_box_xywh=tracker.current_box_xywh,
             gt_box_xywh=gt_box,
             frame_id=idx + 1,
-            score=step_result.pred_score,
+            score_raw=step_result.pred_score,
+            final_conf=step_result.final_confidence,
             save_path=vis_path,
             update_alpha=step_result.update_alpha,
             reason=step_result.reason,
@@ -1207,7 +1216,8 @@ def run_sequence_inference(
 
         debug_records.append({
             "frame_id": idx + 1,
-            "score": float(step_result.pred_score),
+            "score_raw": float(step_result.pred_score),
+            "final_confidence": float(step_result.final_confidence),
             "reason": step_result.reason,
             "update_alpha": float(step_result.update_alpha),
             "prev_box_crop_norm": step_result.prev_box_crop_norm.tolist(),
@@ -1221,8 +1231,9 @@ def run_sequence_inference(
 
         print(
             f"[Infer] Frame {idx+1:04d}/{len(image_paths):04d} | "
-            f"Score {step_result.pred_score:.4f} | "
+            f"ScoreRaw {step_result.pred_score:.4f} | "
             f"Alpha {step_result.update_alpha:.3f} | "
+            f"FinalConf {step_result.final_confidence:.4f} | "
             f"Reason {step_result.reason} | "
             f"RejectStreak {tracker.reject_streak}"
         )

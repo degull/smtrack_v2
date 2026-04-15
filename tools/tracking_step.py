@@ -1,10 +1,8 @@
-# ver2 train&infer 1:1 matching
-
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 import numpy as np
 import torch
@@ -56,6 +54,7 @@ class TrackingStepResult:
 
     pred_score: float
     update_alpha: float
+    final_confidence: float
     hard_reject: bool
     accept_update: bool
 
@@ -70,23 +69,23 @@ def get_tracking_policy_params(cfg) -> TrackingPolicyParams:
         base_search_factor=float(getattr(cfg.test, "search_factor", cfg.data.search_factor)),
         min_search_factor=float(getattr(cfg.test, "min_search_factor", cfg.data.search_factor)),
         max_search_factor=float(getattr(cfg.test, "max_search_factor", cfg.data.search_factor * 1.6)),
-        score_threshold=float(getattr(cfg.test, "accept_score_threshold", 0.25)),
-        emergency_score_threshold=float(getattr(cfg.test, "emergency_score_threshold", 0.05)),
-        template_update_score_threshold=float(getattr(cfg.test, "template_update_score_threshold", 0.35)),
-        max_center_shift_ratio=float(getattr(cfg.test, "max_center_shift_ratio", 2.5)),
-        max_center_shift_pixels=float(getattr(cfg.test, "max_center_shift_pixels", 160.0)),
-        max_scale_change=float(getattr(cfg.test, "max_scale_change", 2.2)),
-        smooth_alpha=float(getattr(cfg.test, "smooth_alpha", 0.65)),
-        size_clamp_min_scale=float(getattr(cfg.test, "size_clamp_min_scale", 0.50)),
-        size_clamp_max_scale=float(getattr(cfg.test, "size_clamp_max_scale", 2.00)),
-        template_update_interval=int(getattr(cfg.test, "template_update_interval", 5)),
-        reject_recovery_search_gain=float(getattr(cfg.test, "reject_recovery_search_gain", 1.15)),
-        max_reject_streak_for_reset=int(getattr(cfg.test, "max_reject_streak_for_reset", 5)),
+        score_threshold=float(getattr(cfg.test, "accept_score_threshold", 0.40)),
+        emergency_score_threshold=float(getattr(cfg.test, "emergency_score_threshold", 0.12)),
+        template_update_score_threshold=float(getattr(cfg.test, "template_update_score_threshold", 0.55)),
+        max_center_shift_ratio=float(getattr(cfg.test, "max_center_shift_ratio", 1.6)),
+        max_center_shift_pixels=float(getattr(cfg.test, "max_center_shift_pixels", 80.0)),
+        max_scale_change=float(getattr(cfg.test, "max_scale_change", 1.6)),
+        smooth_alpha=float(getattr(cfg.test, "smooth_alpha", 0.45)),
+        size_clamp_min_scale=float(getattr(cfg.test, "size_clamp_min_scale", 0.70)),
+        size_clamp_max_scale=float(getattr(cfg.test, "size_clamp_max_scale", 1.40)),
+        template_update_interval=int(getattr(cfg.test, "template_update_interval", 8)),
+        reject_recovery_search_gain=float(getattr(cfg.test, "reject_recovery_search_gain", 1.25)),
+        max_reject_streak_for_reset=int(getattr(cfg.test, "max_reject_streak_for_reset", 3)),
         use_confidence_weighted_update=bool(getattr(cfg.test, "use_confidence_weighted_update", True)),
-        confidence_low=float(getattr(cfg.test, "confidence_low", 0.20)),
-        confidence_high=float(getattr(cfg.test, "confidence_high", 0.70)),
-        alpha_low=float(getattr(cfg.test, "alpha_low", 0.35)),
-        alpha_high=float(getattr(cfg.test, "alpha_high", 0.85)),
+        confidence_low=float(getattr(cfg.test, "confidence_low", 0.30)),
+        confidence_high=float(getattr(cfg.test, "confidence_high", 0.75)),
+        alpha_low=float(getattr(cfg.test, "alpha_low", 0.12)),
+        alpha_high=float(getattr(cfg.test, "alpha_high", 0.55)),
     )
 
 
@@ -379,10 +378,10 @@ def compute_allowed_shift(
     obj_scale = math.sqrt(prev_w * prev_h)
 
     allowed_by_obj = obj_scale * float(max_center_shift_ratio)
-    allowed_by_crop = float(crop_info["crop_size"]) * 0.25
-    allowed = max(16.0, allowed_by_obj)
+    allowed_by_crop = float(crop_info["crop_size"]) * 0.20
+    allowed = max(12.0, allowed_by_obj)
     allowed = min(allowed, allowed_by_crop, max_center_shift_pixels)
-    return float(max(16.0, allowed))
+    return float(max(12.0, allowed))
 
 
 def confidence_to_alpha(
@@ -407,12 +406,32 @@ def soft_motion_penalty(
     max_scale_change: float,
 ) -> float:
     shift_ratio = center_shift / max(allowed_shift, 1e-6)
-    shift_penalty = 1.0 / (1.0 + max(0.0, shift_ratio - 1.0) * 1.5)
+    shift_penalty = 1.0 / (1.0 + max(0.0, shift_ratio - 1.0) * 2.0)
 
     scale_ratio = scale_change / max(max_scale_change, 1e-6)
-    scale_penalty = 1.0 / (1.0 + max(0.0, scale_ratio - 1.0) * 1.5)
+    scale_penalty = 1.0 / (1.0 + max(0.0, scale_ratio - 1.0) * 2.0)
 
-    return float(np.clip(shift_penalty * scale_penalty, 0.10, 1.0))
+    return float(np.clip(shift_penalty * scale_penalty, 0.05, 1.0))
+
+
+def _score_gate(score: float, emergency_thr: float, accept_thr: float) -> float:
+    gate = (score - emergency_thr) / max(accept_thr - emergency_thr, 1e-6)
+    return float(np.clip(gate, 0.0, 1.0))
+
+
+def _is_box_near_border(box_xywh: np.ndarray, img_w: int, img_h: int, margin_ratio: float = 0.02) -> bool:
+    x, y, w, h = box_xywh.astype(np.float32)
+    x2 = x + w
+    y2 = y + h
+    mx = max(2.0, img_w * margin_ratio)
+    my = max(2.0, img_h * margin_ratio)
+    return bool(x <= mx or y <= my or x2 >= (img_w - mx) or y2 >= (img_h - my))
+
+
+def _compute_final_confidence(pred_score: float, update_alpha: float, hard_reject: bool) -> float:
+    if hard_reject:
+        return 0.0
+    return float(np.clip(pred_score * update_alpha, 0.0, 1.0))
 
 
 def tracking_step(
@@ -437,7 +456,7 @@ def tracking_step(
     if reject_streak > 0:
         adaptive_search_factor = min(
             params.max_search_factor,
-            params.base_search_factor * (params.reject_recovery_search_gain ** min(reject_streak, 6)),
+            params.base_search_factor * (params.reject_recovery_search_gain ** min(reject_streak, 4)),
         )
     elif accept_streak >= 3:
         adaptive_search_factor = max(
@@ -495,7 +514,43 @@ def tracking_step(
         or (raw_pred_box_xywh[3] <= 0.0)
     )
 
-    if invalid_pred or pred_score < params.emergency_score_threshold:
+    shift_ratio = motion_scale["center_shift"] / max(allowed_shift, 1e-6)
+    scale_ratio = motion_scale["scale_change"] / max(params.max_scale_change, 1e-6)
+    near_border = _is_box_near_border(raw_pred_box_xywh, img_w, img_h)
+
+    hard_reject = False
+    reject_reason = "hard_reject"
+
+    if invalid_pred:
+        hard_reject = True
+        reject_reason = "invalid_pred"
+    elif pred_score < params.emergency_score_threshold:
+        hard_reject = True
+        reject_reason = "very_low_score"
+    elif pred_score < params.score_threshold:
+        if shift_ratio > 0.80:
+            hard_reject = True
+            reject_reason = "large_shift_low_score"
+        elif scale_ratio > 1.00:
+            hard_reject = True
+            reject_reason = "large_scale_low_score"
+        elif near_border and reject_streak > 0:
+            hard_reject = True
+            reject_reason = "border_low_score_after_reject"
+    elif pred_score < (params.score_threshold + 0.10):
+        if shift_ratio > 1.00:
+            hard_reject = True
+            reject_reason = "large_shift_mid_score"
+        elif scale_ratio > 1.15:
+            hard_reject = True
+            reject_reason = "large_scale_mid_score"
+
+    if reject_streak >= params.max_reject_streak_for_reset and pred_score < (params.score_threshold + 0.05):
+        hard_reject = True
+        reject_reason = "reject_streak_hold"
+
+    if hard_reject:
+        final_confidence = _compute_final_confidence(pred_score, 0.0, True)
         return TrackingStepResult(
             outputs=outputs,
             search_tensor=search_t.detach().squeeze(0).cpu(),
@@ -507,12 +562,13 @@ def tracking_step(
             final_box_xywh=current_box_xywh.copy(),
             pred_score=pred_score,
             update_alpha=0.0,
+            final_confidence=final_confidence,
             hard_reject=True,
             accept_update=False,
             reject_streak_next=reject_streak + 1,
             accept_streak_next=0,
             h_prev_list_next=h_prev_list,
-            reason="reject_invalid_or_very_low_score",
+            reason=reject_reason,
         )
 
     base_alpha = params.smooth_alpha
@@ -531,7 +587,24 @@ def tracking_step(
         scale_change=motion_scale["scale_change"],
         max_scale_change=params.max_scale_change,
     )
-    update_alpha = float(np.clip(base_alpha * motion_penalty, 0.15, 0.95))
+
+    score_gate = _score_gate(
+        score=pred_score,
+        emergency_thr=params.emergency_score_threshold,
+        accept_thr=params.score_threshold,
+    )
+
+    update_alpha = float(np.clip(base_alpha * motion_penalty, 0.05, 0.45))
+    update_alpha *= float(0.20 + 0.80 * score_gate)
+
+    if shift_ratio > 0.70:
+        update_alpha *= 0.60
+    if scale_ratio > 0.85:
+        update_alpha *= 0.70
+    if near_border:
+        update_alpha *= 0.80
+
+    update_alpha = float(np.clip(update_alpha, 0.03, 0.45))
 
     candidate_box_xywh = clamp_box_size_relative(
         box_xywh=raw_pred_box_xywh,
@@ -546,28 +619,9 @@ def tracking_step(
     final_box_xywh = blend_boxes_xywh(current_box_xywh, candidate_box_xywh, update_alpha)
     final_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
 
-    if reject_streak >= params.max_reject_streak_for_reset and pred_score < params.score_threshold:
-        return TrackingStepResult(
-            outputs=outputs,
-            search_tensor=search_t.detach().squeeze(0).cpu(),
-            search_crop_pil=search_crop,
-            crop_info=crop_info,
-            prev_box_crop_norm=prev_box_crop_norm_np,
-            raw_pred_box_xywh=raw_pred_box_xywh,
-            candidate_box_xywh=candidate_box_xywh,
-            final_box_xywh=current_box_xywh.copy(),
-            pred_score=pred_score,
-            update_alpha=0.0,
-            hard_reject=True,
-            accept_update=False,
-            reject_streak_next=reject_streak + 1,
-            accept_streak_next=0,
-            h_prev_list_next=h_prev_list,
-            reason="hold_after_long_reject",
-        )
-
     accept_update = pred_score >= params.score_threshold
     next_h = outputs.get("h_next_list", h_prev_list) if accept_update else h_prev_list
+    final_confidence = _compute_final_confidence(pred_score, update_alpha, False)
 
     return TrackingStepResult(
         outputs=outputs,
@@ -580,6 +634,7 @@ def tracking_step(
         final_box_xywh=final_box_xywh,
         pred_score=pred_score,
         update_alpha=update_alpha,
+        final_confidence=final_confidence,
         hard_reject=False,
         accept_update=accept_update,
         reject_streak_next=0 if accept_update else reject_streak + 1,

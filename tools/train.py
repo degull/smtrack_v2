@@ -2095,7 +2095,8 @@ def draw_frame_result(
     pred_box_xywh: np.ndarray,
     gt_box_xywh: Optional[np.ndarray],
     frame_id: int,
-    score: float,
+    score_raw: float,
+    final_conf: float,
     save_path: str,
     update_alpha: float,
     reason: str,
@@ -2113,9 +2114,15 @@ def draw_frame_result(
         pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
         gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
         iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
-        text = f"Frame {frame_id:04d} | Score={score:.3f} | IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+            f"IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
+        )
     else:
-        text = f"Frame {frame_id:04d} | Score={score:.3f} | alpha={update_alpha:.3f} | {reason}"
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+            f"alpha={update_alpha:.3f} | {reason}"
+        )
 
     draw.text((5, 5), text, fill=(255, 255, 0))
     image.save(save_path)
@@ -2385,11 +2392,13 @@ def run_one_sequence_rollout(
 
     step_losses, step_cls, step_l1, step_giou = [], [], [], []
     step_ious, step_scores, step_score_targets, step_final_aux = [], [], [], []
+    step_alphas, step_final_confs = [], []
     pred_box_seq = []
 
     final_outputs = None
     final_target_boxes = None
     final_search_tensor_for_vis = None
+    last_step_result = None
 
     reject_streak = 0
     accept_streak = 0
@@ -2458,6 +2467,8 @@ def run_one_sequence_rollout(
         step_l1.append(loss_dict_t["loss_l1"])
         step_giou.append(loss_dict_t["loss_giou"])
         step_final_aux.append(aux_final_loss_t)
+        step_alphas.append(torch.tensor(step_result.update_alpha, device=device))
+        step_final_confs.append(torch.tensor(step_result.final_confidence, device=device))
 
         with torch.no_grad():
             step_ious.append(compute_batch_iou(pred_boxes_t.detach(), target_boxes_t.detach()).mean())
@@ -2500,6 +2511,7 @@ def run_one_sequence_rollout(
         final_outputs = outputs
         final_target_boxes = target_boxes_t
         final_search_tensor_for_vis = step_result.search_tensor
+        last_step_result = step_result
 
     weighted_loss = torch.stack(step_losses) * seq_weights
     total_loss = weighted_loss.sum()
@@ -2526,11 +2538,14 @@ def run_one_sequence_rollout(
         "iou": float((torch.stack(step_ious) * seq_weights).sum().item()),
         "score": float((torch.stack(step_scores) * seq_weights).sum().item()),
         "score_tgt": float((torch.stack(step_score_targets) * seq_weights).sum().item()),
+        "alpha": float((torch.stack(step_alphas) * seq_weights).sum().item()),
+        "final_confidence": float((torch.stack(step_final_confs) * seq_weights).sum().item()),
         "seq_len": len(search_image_paths),
         "state_norm": compute_state_norm(h_prev_list),
         "teacher_force_prob": float(teacher_force_prob),
         "temporal_loss": float(temporal_loss.item()),
         "final_search_tensor_for_vis": final_search_tensor_for_vis,
+        "last_step_result": last_step_result,
         "skip_batch": False,
     }
 
@@ -2548,6 +2563,11 @@ def parse_temporal_batch(batch: Dict[str, Any]):
 
 
 def build_fixed_mini_infer_sequence(cfg, split: str = "val") -> Optional[str]:
+    seq_dir_from_cfg = getattr(cfg.train, "mini_infer_sequence_dir", None)
+    if seq_dir_from_cfg is not None and str(seq_dir_from_cfg).strip() != "":
+        if os.path.isdir(seq_dir_from_cfg):
+            return seq_dir_from_cfg
+
     split_dir = os.path.join(cfg.data.data_root, split)
     if not os.path.isdir(split_dir):
         return None
@@ -2604,6 +2624,7 @@ def run_fixed_mini_infer(
 
     pred_boxes = [current_box_xywh.copy()]
     frame_scores = [1.0]
+    frame_final_confs = [1.0]
     reject_flags = [0]
     reasons = ["init_gt"]
 
@@ -2614,7 +2635,8 @@ def run_fixed_mini_infer(
             pred_box_xywh=current_box_xywh,
             gt_box_xywh=gt_boxes[0],
             frame_id=1,
-            score=1.0,
+            score_raw=1.0,
+            final_conf=1.0,
             save_path=os.path.join(save_dir, "00000001.jpg"),
             update_alpha=1.0,
             reason="init_gt",
@@ -2647,6 +2669,7 @@ def run_fixed_mini_infer(
 
         pred_boxes.append(current_box_xywh.copy())
         frame_scores.append(float(step_result.pred_score))
+        frame_final_confs.append(float(step_result.final_confidence))
         reject_flags.append(1 if step_result.hard_reject else 0)
         reasons.append(step_result.reason)
 
@@ -2673,7 +2696,8 @@ def run_fixed_mini_infer(
                 pred_box_xywh=current_box_xywh,
                 gt_box_xywh=gt_boxes[idx] if idx < len(gt_boxes) else None,
                 frame_id=idx + 1,
-                score=float(step_result.pred_score),
+                score_raw=float(step_result.pred_score),
+                final_conf=float(step_result.final_confidence),
                 save_path=os.path.join(save_dir, f"{idx+1:08d}.jpg"),
                 update_alpha=float(step_result.update_alpha),
                 reason=step_result.reason,
@@ -2686,6 +2710,7 @@ def run_fixed_mini_infer(
     mean_iou = float(np.mean(ious))
     last_iou = float(ious[-1])
     avg_score = float(np.mean(frame_scores))
+    avg_final_conf = float(np.mean(frame_final_confs))
     num_rejects = int(np.sum(reject_flags))
 
     max_reject_streak = 0
@@ -2703,6 +2728,7 @@ def run_fixed_mini_infer(
         "mean_iou": mean_iou,
         "last_iou": last_iou,
         "avg_score": avg_score,
+        "avg_final_confidence": avg_final_conf,
         "num_rejects": num_rejects,
         "max_reject_streak": max_reject_streak,
         "final_reason": reasons[-1],
@@ -2715,11 +2741,13 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
 
     loss_list, cls_list, l1_list, giou_list = [], [], [], []
     iou_list, score_list, score_tgt_list = [], [], []
+    alpha_list, final_conf_list = [], []
     seq_len_list, state_norm_list, temp_loss_list, tf_prob_list = [], [], [], []
 
     final_outputs_any = None
     final_target_any = None
     final_search_tensor_any = None
+    last_step_result_any = None
     skipped = 0
 
     for b in range(batch_size):
@@ -2749,6 +2777,8 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
         iou_list.append(torch.tensor(stats_b["iou"], device=device))
         score_list.append(torch.tensor(stats_b["score"], device=device))
         score_tgt_list.append(torch.tensor(stats_b["score_tgt"], device=device))
+        alpha_list.append(torch.tensor(stats_b["alpha"], device=device))
+        final_conf_list.append(torch.tensor(stats_b["final_confidence"], device=device))
         seq_len_list.append(torch.tensor(float(stats_b["seq_len"]), device=device))
         state_norm_list.append(torch.tensor(stats_b["state_norm"], device=device))
         temp_loss_list.append(torch.tensor(stats_b["temporal_loss"], device=device))
@@ -2757,6 +2787,7 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
         final_outputs_any = final_outputs_b
         final_target_any = final_target_b
         final_search_tensor_any = stats_b.get("final_search_tensor_for_vis", None)
+        last_step_result_any = stats_b.get("last_step_result", None)
 
     if len(loss_list) == 0:
         return None, None, None, None, {"skip_batch": True, "skip_reason": "all_samples_skipped"}, None
@@ -2771,17 +2802,63 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
         "iou": float(torch.stack(iou_list).mean().item()),
         "score": float(torch.stack(score_list).mean().item()),
         "score_tgt": float(torch.stack(score_tgt_list).mean().item()),
+        "alpha": float(torch.stack(alpha_list).mean().item()),
+        "final_confidence": float(torch.stack(final_conf_list).mean().item()),
         "seq_len": float(torch.stack(seq_len_list).mean().item()),
         "state_norm": float(torch.stack(state_norm_list).mean().item()),
         "teacher_force_prob": float(torch.stack(tf_prob_list).mean().item()),
         "temporal_loss": float(torch.stack(temp_loss_list).mean().item()),
+        "last_step_result": last_step_result_any,
         "skip_batch": False,
         "skipped_samples": skipped,
     }
     return out_loss, out_dict, final_outputs_any, final_target_any, stats, final_search_tensor_any
 
 
-def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, epoch: int, total_epochs: int, epoch_start_time: float, preview_dir: str):
+@torch.no_grad()
+def run_mid_batch_mini_infer(
+    model,
+    cfg,
+    device: torch.device,
+    fixed_seq_dir: Optional[str],
+    batch_idx: int,
+    epoch: int,
+    mini_infer_dir: str,
+):
+    if fixed_seq_dir is None:
+        return None
+
+    save_vis = bool(getattr(cfg.train, "mini_infer_visualize", False))
+    max_frames = int(getattr(cfg.train, "mini_infer_max_frames", 7))
+    save_dir = None
+    if save_vis:
+        save_dir = os.path.join(mini_infer_dir, f"epoch_{epoch:03d}_batch_{batch_idx:04d}")
+
+    return run_fixed_mini_infer(
+        model=model,
+        cfg=cfg,
+        device=device,
+        seq_dir=fixed_seq_dir,
+        save_dir=save_dir,
+        max_frames=max_frames,
+    )
+
+
+def train_one_epoch(
+    model,
+    criterion,
+    optimizer,
+    scaler,
+    loader,
+    device,
+    cfg,
+    epoch: int,
+    total_epochs: int,
+    epoch_start_time: float,
+    preview_dir: str,
+    fixed_seq_dir: Optional[str],
+    mini_infer_dir: str,
+):
     model.train()
 
     loss_meter = AverageMeter("loss")
@@ -2791,6 +2868,8 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
+    alpha_meter = AverageMeter("alpha")
+    final_conf_meter = AverageMeter("final_conf")
     seq_len_meter = AverageMeter("seq_len")
     state_norm_meter = AverageMeter("state_norm")
     temp_loss_meter = AverageMeter("temp_loss")
@@ -2798,6 +2877,7 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
 
     num_batches = len(loader)
     skipped_batches = 0
+    mini_infer_interval = int(getattr(cfg.train, "mini_infer_batch_interval", 200))
 
     for batch_idx, batch in enumerate(loader, start=1):
         optimizer.zero_grad(set_to_none=True)
@@ -2843,6 +2923,8 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
         iou_meter.update(stats["iou"], 1)
         score_meter.update(stats["score"], 1)
         score_target_meter.update(stats["score_tgt"], 1)
+        alpha_meter.update(stats["alpha"], 1)
+        final_conf_meter.update(stats["final_confidence"], 1)
         seq_len_meter.update(stats["seq_len"], 1)
         state_norm_meter.update(stats["state_norm"], 1)
         temp_loss_meter.update(stats["temporal_loss"], 1)
@@ -2859,8 +2941,10 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
             f"L1 {l1_meter.avg:.4f} | "
             f"GIoU {giou_meter.avg:.4f} | "
             f"IoU {iou_meter.avg:.4f} | "
-            f"Score {score_meter.avg:.4f} | "
+            f"ScoreRaw {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
+            f"Alpha {alpha_meter.avg:.4f} | "
+            f"FinalConf {final_conf_meter.avg:.4f} | "
             f"Temp {temp_loss_meter.avg:.4f} | "
             f"TFProb {tf_prob_meter.avg:.3f} | "
             f"SeqLen {seq_len_meter.avg:.2f} | "
@@ -2875,8 +2959,9 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
             title = (
                 f"Train E{epoch:03d} "
                 f"IoU={stats['iou']:.3f} "
-                f"PredScore={pred_scores.detach().sigmoid().mean().item():.3f} "
-                f"TF={stats['teacher_force_prob']:.2f}"
+                f"ScoreRaw={pred_scores.detach().sigmoid().mean().item():.3f} "
+                f"Alpha={stats['alpha']:.3f} "
+                f"FinalConf={stats['final_confidence']:.3f}"
             )
             draw_boxes_on_search_image(
                 search_tensor=final_search_tensor,
@@ -2888,6 +2973,30 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
                 title_text=title,
             )
 
+        if fixed_seq_dir is not None and mini_infer_interval > 0 and (batch_idx % mini_infer_interval == 0):
+            model.eval()
+            mid_stats = run_mid_batch_mini_infer(
+                model=model,
+                cfg=cfg,
+                device=device,
+                fixed_seq_dir=fixed_seq_dir,
+                batch_idx=batch_idx,
+                epoch=epoch,
+                mini_infer_dir=mini_infer_dir,
+            )
+            model.train()
+
+            if mid_stats is not None:
+                print(
+                    f"[Mini Infer @ Batch] Epoch {epoch:03d} | Batch {batch_idx:04d} | "
+                    f"MeanIoU {mid_stats['mean_iou']:.4f} | "
+                    f"LastIoU {mid_stats['last_iou']:.4f} | "
+                    f"ScoreRaw {mid_stats['avg_score']:.4f} | "
+                    f"FinalConf {mid_stats['avg_final_confidence']:.4f} | "
+                    f"Rejects {mid_stats['num_rejects']} | "
+                    f"MaxRejectStreak {mid_stats['max_reject_streak']}"
+                )
+
     return {
         "loss": loss_meter.avg,
         "cls": cls_meter.avg,
@@ -2895,6 +3004,8 @@ def train_one_epoch(model, criterion, optimizer, scaler, loader, device, cfg, ep
         "giou": giou_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
+        "alpha": alpha_meter.avg,
+        "final_confidence": final_conf_meter.avg,
         "seq_len": seq_len_meter.avg,
         "state_norm": state_norm_meter.avg,
         "temporal_loss": temp_loss_meter.avg,
@@ -2914,6 +3025,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
+    alpha_meter = AverageMeter("alpha")
+    final_conf_meter = AverageMeter("final_conf")
     seq_len_meter = AverageMeter("seq_len")
     state_norm_meter = AverageMeter("state_norm")
     temp_loss_meter = AverageMeter("temp_loss")
@@ -2950,6 +3063,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
         iou_meter.update(stats["iou"], 1)
         score_meter.update(stats["score"], 1)
         score_target_meter.update(stats["score_tgt"], 1)
+        alpha_meter.update(stats["alpha"], 1)
+        final_conf_meter.update(stats["final_confidence"], 1)
         seq_len_meter.update(stats["seq_len"], 1)
         state_norm_meter.update(stats["state_norm"], 1)
         temp_loss_meter.update(stats["temporal_loss"], 1)
@@ -2963,8 +3078,10 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
             f"L1 {l1_meter.avg:.4f} | "
             f"GIoU {giou_meter.avg:.4f} | "
             f"IoU {iou_meter.avg:.4f} | "
-            f"Score {score_meter.avg:.4f} | "
+            f"ScoreRaw {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
+            f"Alpha {alpha_meter.avg:.4f} | "
+            f"FinalConf {final_conf_meter.avg:.4f} | "
             f"Temp {temp_loss_meter.avg:.4f} | "
             f"SeqLen {seq_len_meter.avg:.2f} | "
             f"StateNorm {state_norm_meter.avg:.4f} | "
@@ -2977,7 +3094,9 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
             title = (
                 f"Val E{epoch:03d} "
                 f"IoU={stats['iou']:.3f} "
-                f"PredScore={pred_scores.detach().sigmoid().mean().item():.3f}"
+                f"ScoreRaw={pred_scores.detach().sigmoid().mean().item():.3f} "
+                f"Alpha={stats['alpha']:.3f} "
+                f"FinalConf={stats['final_confidence']:.3f}"
             )
             draw_boxes_on_search_image(
                 search_tensor=final_search_tensor,
@@ -2996,6 +3115,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
         "giou": giou_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
+        "alpha": alpha_meter.avg,
+        "final_confidence": final_conf_meter.avg,
         "seq_len": seq_len_meter.avg,
         "state_norm": state_norm_meter.avg,
         "temporal_loss": temp_loss_meter.avg,
@@ -3135,7 +3256,8 @@ def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None
 
     _save_curve(history["train_loss"], history["val_loss"], "Training / Validation Loss", "Loss", "loss_curve.png", "train_loss", "val_loss")
     _save_curve(history["train_iou"], history["val_iou"], "Training / Validation IoU", "IoU", "iou_curve.png", "train_iou", "val_iou")
-    _save_curve(history["train_score"], history["val_score"], "Training / Validation Score", "Score", "score_curve.png", "train_score", "val_score")
+    _save_curve(history["train_score"], history["val_score"], "Training / Validation ScoreRaw", "ScoreRaw", "score_curve.png", "train_score", "val_score")
+    _save_curve(history["train_final_confidence"], history["val_final_confidence"], "Training / Validation Final Confidence", "Final Confidence", "final_conf_curve.png", "train_final_conf", "val_final_conf")
     _save_curve(history["online_val_mean_iou"], history["mini_infer_mean_iou"], "Online Val / Mini Infer Mean IoU", "Mean IoU", "tracking_quality_curve.png", "online_val_mean_iou", "mini_infer_mean_iou")
 
     plt.figure(figsize=(8, 5))
@@ -3222,10 +3344,14 @@ def main():
         "train_loss": [],
         "train_iou": [],
         "train_score": [],
+        "train_alpha": [],
+        "train_final_confidence": [],
         "train_state_norm": [],
         "val_loss": [],
         "val_iou": [],
         "val_score": [],
+        "val_alpha": [],
+        "val_final_confidence": [],
         "val_state_norm": [],
         "online_val_mean_iou": [],
         "online_val_drift_rate": [],
@@ -3233,6 +3359,7 @@ def main():
         "mini_infer_mean_iou": [],
         "mini_infer_last_iou": [],
         "mini_infer_avg_score": [],
+        "mini_infer_avg_final_confidence": [],
         "mini_infer_rejects": [],
         "mini_infer_max_reject_streak": [],
         "lr": [],
@@ -3262,6 +3389,8 @@ def main():
             total_epochs=cfg.train.epochs,
             epoch_start_time=epoch_start,
             preview_dir=vis_dir,
+            fixed_seq_dir=fixed_seq_dir,
+            mini_infer_dir=mini_infer_dir,
         )
 
         val_stats = validate_one_epoch(
@@ -3296,6 +3425,7 @@ def main():
             "mean_iou": 0.0,
             "last_iou": 0.0,
             "avg_score": 0.0,
+            "avg_final_confidence": 0.0,
             "num_rejects": 0,
             "max_reject_streak": 0,
             "final_reason": "",
@@ -3307,8 +3437,8 @@ def main():
                 cfg=cfg,
                 device=device,
                 seq_dir=fixed_seq_dir,
-                save_dir=mini_seq_save_dir if bool(getattr(cfg.train, "online_val_visualize", False)) else None,
-                max_frames=int(getattr(cfg.data, "online_val_sequence_length", 7)) if hasattr(cfg.data, "online_val_sequence_length") else None,
+                save_dir=mini_seq_save_dir if bool(getattr(cfg.train, "mini_infer_visualize", False)) else None,
+                max_frames=int(getattr(cfg.train, "mini_infer_max_frames", 7)),
             ) or mini_infer_stats
 
         scheduler.step()
@@ -3320,11 +3450,15 @@ def main():
         history["train_loss"].append(train_stats["loss"])
         history["train_iou"].append(train_stats["iou"])
         history["train_score"].append(train_stats["score"])
+        history["train_alpha"].append(train_stats["alpha"])
+        history["train_final_confidence"].append(train_stats["final_confidence"])
         history["train_state_norm"].append(train_stats["state_norm"])
 
         history["val_loss"].append(val_stats["loss"])
         history["val_iou"].append(val_stats["iou"])
         history["val_score"].append(val_stats["score"])
+        history["val_alpha"].append(val_stats["alpha"])
+        history["val_final_confidence"].append(val_stats["final_confidence"])
         history["val_state_norm"].append(val_stats["state_norm"])
 
         history["online_val_mean_iou"].append(online_val_stats["mean_iou"])
@@ -3334,6 +3468,7 @@ def main():
         history["mini_infer_mean_iou"].append(mini_infer_stats["mean_iou"])
         history["mini_infer_last_iou"].append(mini_infer_stats["last_iou"])
         history["mini_infer_avg_score"].append(mini_infer_stats["avg_score"])
+        history["mini_infer_avg_final_confidence"].append(mini_infer_stats["avg_final_confidence"])
         history["mini_infer_rejects"].append(float(mini_infer_stats["num_rejects"]))
         history["mini_infer_max_reject_streak"].append(float(mini_infer_stats["max_reject_streak"]))
 
@@ -3352,13 +3487,17 @@ def main():
         print(
             f"[Train] Loss {train_stats['loss']:.4f} | "
             f"IoU {train_stats['iou']:.4f} | "
-            f"Score {train_stats['score']:.4f} | "
+            f"ScoreRaw {train_stats['score']:.4f} | "
+            f"Alpha {train_stats['alpha']:.4f} | "
+            f"FinalConf {train_stats['final_confidence']:.4f} | "
             f"StateNorm {train_stats['state_norm']:.4f}"
         )
         print(
             f"[Valid] Loss {val_stats['loss']:.4f} | "
             f"IoU {val_stats['iou']:.4f} | "
-            f"Score {val_stats['score']:.4f} | "
+            f"ScoreRaw {val_stats['score']:.4f} | "
+            f"Alpha {val_stats['alpha']:.4f} | "
+            f"FinalConf {val_stats['final_confidence']:.4f} | "
             f"StateNorm {val_stats['state_norm']:.4f}"
         )
         print(
@@ -3370,7 +3509,8 @@ def main():
         print(
             f"[Mini Infer] MeanIoU {mini_infer_stats['mean_iou']:.4f} | "
             f"LastIoU {mini_infer_stats['last_iou']:.4f} | "
-            f"AvgScore {mini_infer_stats['avg_score']:.4f} | "
+            f"ScoreRaw {mini_infer_stats['avg_score']:.4f} | "
+            f"FinalConf {mini_infer_stats['avg_final_confidence']:.4f} | "
             f"Rejects {mini_infer_stats['num_rejects']} | "
             f"MaxRejectStreak {mini_infer_stats['max_reject_streak']} | "
             f"Frames {mini_infer_stats['num_frames']}"

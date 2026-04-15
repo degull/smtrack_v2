@@ -123,7 +123,7 @@ class TrainConfig:
     # Temporal training
     # --------------------------------------------------
     temporal_unroll: int = 5
-    state_detach_interval: int = 5
+    state_detach_interval: int = 7
 
     # --------------------------------------------------
     # Sequence loss weighting
@@ -203,7 +203,8 @@ class TrainConfig:
     # --------------------------------------------------
     mini_infer_max_frames: int = 7
     mini_infer_sequence_dir: Optional[str] = None
-    mini_infer_visualize: bool = False
+    mini_infer_visualize: bool = True
+    mini_infer_batch_interval: int = 200
 
     # Drift metric
     drift_iou_threshold: float = 0.2
@@ -306,7 +307,7 @@ class TestConfig:
     # --------------------------------------------------
     # Inference
     # --------------------------------------------------
-    template_update_interval: int = 5
+    template_update_interval: int = 8
     score_threshold: float = 0.5
     save_results: bool = True
     visualize: bool = False
@@ -322,32 +323,29 @@ class TestConfig:
     # --------------------------------------------------
     # Stable online inference
     # --------------------------------------------------
-    accept_score_threshold: float = 0.25
-    emergency_score_threshold: float = 0.05
-    template_update_score_threshold: float = 0.35
+    accept_score_threshold = 0.40
+    emergency_score_threshold = 0.12
+    template_update_score_threshold = 0.55
 
     reject_edge_sticky: bool = True
     reject_edge_score_threshold: float = 0.30
 
-    max_center_shift_ratio: float = 2.5
-    max_center_shift_pixels: float = 160.0
+    max_center_shift_ratio: float = 1.6
+    max_center_shift_pixels: float = 80.0
+    max_scale_change: float = 1.6
 
-    # NOTE:
-    # scale change는 reject 기준이 아니라 clamp 참고 기준
-    max_scale_change: float = 2.2
+    smooth_alpha: float = 0.45
+    size_clamp_min_scale: float = 0.70
+    size_clamp_max_scale: float = 1.40
 
-    smooth_alpha: float = 0.65
-    size_clamp_min_scale: float = 0.50
-    size_clamp_max_scale: float = 2.00
-
-    reject_recovery_search_gain: float = 1.15
-    max_reject_streak_for_reset: int = 5
+    reject_recovery_search_gain: float = 1.25
+    max_reject_streak_for_reset: int = 3
 
     use_confidence_weighted_update: bool = True
-    confidence_low: float = 0.20
-    confidence_high: float = 0.70
-    alpha_low: float = 0.35
-    alpha_high: float = 0.85
+    confidence_low: float = 0.30
+    confidence_high: float = 0.75
+    alpha_low: float = 0.12
+    alpha_high: float = 0.6
 
     # --------------------------------------------------
     # Online evaluation metrics
