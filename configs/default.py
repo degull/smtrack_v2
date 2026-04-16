@@ -20,7 +20,7 @@ class ModelConfig:
     drop_path_rate: float = 0.1
 
     use_tgsn: bool = True
-    use_sa_assm: bool = True
+    use_sa_assm: bool = False
     use_air: bool = True
 
     tgsn_topk: int = 8
@@ -134,7 +134,7 @@ class TrainConfig:
     mini_infer_max_frames: Optional[int] = None
     mini_infer_sequence_dir: Optional[str] = None
     mini_infer_visualize: bool = True
-    mini_infer_batch_interval: int = 200
+    mini_infer_batch_interval: int = 100
 
     drift_iou_threshold: float = 0.2
     drift_patience: int = 3
@@ -244,6 +244,23 @@ class TestConfig:
     suspicious_motion_ratio: float = 0.90
     suspicious_scale_ratio: float = 0.95
     reliable_update_threshold: float = 0.55
+
+    recovery_trigger_streak: int = 2
+    recovery_max_search_factor: float = 10.0
+    recovery_accept_conf: float = 0.15
+    recovery_alpha: float = 0.28
+    recovery_motion_relax: float = 2.2
+    recovery_scale_relax: float = 1.6
+    recovery_soft_reset_streak: int = 7
+
+    recovery_candidate_blend_alpha: float = 0.45
+    recovery_max_center_shift_ratio: float = 1.45
+    recovery_max_size_expand: float = 1.30
+
+    recovery_force_accept_conf: float = 0.10
+    recovery_force_alpha: float = 0.52
+    recovery_streak_decay: int = 3
+    recovery_anchor_mix_alpha: float = 0.55
 
 
 @dataclass
