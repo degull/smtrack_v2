@@ -23,6 +23,14 @@ class ModelConfig:
     use_sa_assm: bool = False
     use_air: bool = True
 
+    # --------------------------------------------------
+    # Recovery Head
+    # --------------------------------------------------
+    use_recovery_head: bool = True
+    recovery_head_dim: int = 256
+    recovery_head_layers: int = 3
+    recovery_head_dropout: float = 0.0
+
     tgsn_topk: int = 8
     tgsn_temp: float = 1.0
 
@@ -146,6 +154,12 @@ class TrainConfig:
     state_stability_eps: float = 1e-6
     skip_nonfinite_outputs: bool = True
 
+    recovery_cls_loss_weight: float = 1.0
+    recovery_score_loss_weight: float = 1.0
+    recovery_l1_loss_weight: float = 5.0
+    recovery_giou_loss_weight: float = 2.0
+    use_recovery_score_reg_loss: bool = True
+
 
 @dataclass
 class DataConfig:
@@ -261,6 +275,12 @@ class TestConfig:
     recovery_force_alpha: float = 0.52
     recovery_streak_decay: int = 3
     recovery_anchor_mix_alpha: float = 0.55
+
+    # --------------------------------------------------
+    # Recovery Head usage policy
+    # --------------------------------------------------
+    recovery_score_threshold: float = 0.25
+    recovery_use_when_reject_streak: int = 2
 
 
 @dataclass

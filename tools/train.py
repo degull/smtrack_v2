@@ -1769,7 +1769,6 @@ def build_quality_targets_advanced(
         raw_iou_image = compute_iou_xywh_np(raw_pred_box_xywh, gt_box_xywh)
         penalty = 1.0
 
-        # image-space IoU가 낮으면 score target을 강하게 깎음
         if raw_iou_image < 0.20:
             penalty *= 0.00
         elif raw_iou_image < 0.40:
@@ -1777,24 +1776,48 @@ def build_quality_targets_advanced(
         elif raw_iou_image < 0.55:
             penalty *= 0.50
 
-        # motion inconsistency
         if center_shift > allowed_shift:
             penalty *= 0.10
         elif center_shift > allowed_shift * 0.8:
             penalty *= 0.50
 
-        # scale inconsistency
         if scale_change > max_scale_change:
             penalty *= 0.10
         elif scale_change > max_scale_change * 0.9:
             penalty *= 0.50
 
-        # edge sticky
         if edge_name != "":
             penalty *= 0.50
 
         quality = (iou_crop * valid * penalty).unsqueeze(-1)
         return quality, float(raw_iou_image), float(penalty)
+
+
+def build_recovery_quality_targets(
+    recovery_boxes: torch.Tensor,
+    target_boxes: torch.Tensor,
+    valid_mask: torch.Tensor,
+    base_target_scores: torch.Tensor,
+    reject_like: bool,
+    suspicious_like: bool,
+) -> torch.Tensor:
+    """
+    Recovery head는 일반 score보다 reject/suspicious 상황에서 더 적극적으로
+    GT 쪽으로 끌어당기도록 target quality를 조금 더 높게 준다.
+    """
+    with torch.no_grad():
+        iou_recovery = compute_batch_iou(recovery_boxes.detach(), target_boxes.detach())
+        valid = valid_mask.float().view(-1)
+        target = (iou_recovery * valid).unsqueeze(-1)
+
+        if reject_like:
+            target = torch.maximum(target, base_target_scores * 1.25)
+        elif suspicious_like:
+            target = torch.maximum(target, base_target_scores * 1.10)
+        else:
+            target = torch.maximum(target, base_target_scores)
+
+        return target.clamp(0.0, 1.0)
 
 
 def compute_temporal_smoothness_loss(
@@ -2013,6 +2036,7 @@ def run_one_sequence_rollout(
     seq_weights = build_temporal_weights(len(search_image_paths), cfg, device=device)
 
     step_losses, step_cls, step_l1, step_giou = [], [], [], []
+    step_recovery_cls, step_recovery_iou = [], []
     step_ious, step_scores, step_score_targets, step_final_aux = [], [], [], []
     step_alphas, step_final_confs = [], []
     pred_box_seq = []
@@ -2050,6 +2074,9 @@ def run_one_sequence_rollout(
         outputs = step_result.outputs
         pred_boxes_t = outputs["pred_boxes"]
         pred_scores_t = outputs["pred_scores"]
+        recovery_boxes_t = outputs.get("recovery_boxes", None)
+        recovery_scores_t = outputs.get("recovery_scores", None)
+
         pred_score = step_result.pred_score
 
         target_box_norm_np = build_target_box_norm_in_crop(gt_box_xywh, step_result.crop_info)
@@ -2069,11 +2096,29 @@ def run_one_sequence_rollout(
             edge_name=step_result.edge_name,
         )
 
+        reject_like = bool(step_result.hard_reject)
+        suspicious_like = bool(step_result.suspicious)
+
+        recovery_target_scores_t = None
+        if recovery_boxes_t is not None and recovery_scores_t is not None:
+            recovery_target_scores_t = build_recovery_quality_targets(
+                recovery_boxes=recovery_boxes_t,
+                target_boxes=target_boxes_t,
+                valid_mask=valid_mask_t,
+                base_target_scores=target_scores_t,
+                reject_like=reject_like,
+                suspicious_like=suspicious_like,
+            )
+
         raw_loss_t, loss_dict_t = criterion(
             pred_boxes=pred_boxes_t,
             pred_scores=pred_scores_t,
             target_boxes=target_boxes_t,
             target_scores=target_scores_t,
+            recovery_boxes=recovery_boxes_t,
+            recovery_scores=recovery_scores_t,
+            recovery_target_boxes=target_boxes_t,
+            recovery_target_scores=recovery_target_scores_t,
             return_aux=True,
         )
 
@@ -2093,6 +2138,8 @@ def run_one_sequence_rollout(
         step_cls.append(loss_dict_t["loss_cls"])
         step_l1.append(loss_dict_t["loss_l1"])
         step_giou.append(loss_dict_t["loss_giou"])
+        step_recovery_cls.append(loss_dict_t.get("recovery_loss_cls", pred_boxes_t.new_zeros(())))
+        step_recovery_iou.append(loss_dict_t.get("recovery_box_iou_mean", pred_boxes_t.new_zeros(())))
         step_final_aux.append(aux_final_loss_t)
         step_alphas.append(torch.tensor(step_result.update_alpha, device=device))
         step_final_confs.append(torch.tensor(step_result.final_confidence, device=device))
@@ -2150,6 +2197,8 @@ def run_one_sequence_rollout(
         "loss_l1": (torch.stack(step_l1) * seq_weights).sum(),
         "loss_giou": (torch.stack(step_giou) * seq_weights).sum(),
         "loss_final_aux": (torch.stack(step_final_aux) * seq_weights).sum(),
+        "recovery_loss_cls": (torch.stack(step_recovery_cls) * seq_weights).sum(),
+        "recovery_box_iou_mean": (torch.stack(step_recovery_iou) * seq_weights).sum(),
     }
 
     temporal_loss = torch.tensor(0.0, device=device)
@@ -2169,6 +2218,8 @@ def run_one_sequence_rollout(
         "score_tgt": float((torch.stack(step_score_targets) * seq_weights).sum().item()),
         "alpha": float((torch.stack(step_alphas) * seq_weights).sum().item()),
         "final_confidence": float((torch.stack(step_final_confs) * seq_weights).sum().item()),
+        "recovery_cls": float(agg_loss_dict["recovery_loss_cls"].item()),
+        "recovery_iou": float(agg_loss_dict["recovery_box_iou_mean"].item()),
         "seq_len": len(search_image_paths),
         "state_norm": 0.0 if h_prev_list is None else 1.0,
         "teacher_force_prob": float(teacher_force_prob),
@@ -2390,6 +2441,7 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
     batch_size = template_batch.shape[0]
 
     loss_list, cls_list, l1_list, giou_list = [], [], [], []
+    recovery_cls_list, recovery_iou_list = [], []
     iou_list, score_list, score_tgt_list = [], [], []
     alpha_list, final_conf_list = [], []
     seq_len_list, temp_loss_list, tf_prob_list = [], [], []
@@ -2423,6 +2475,8 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
         cls_list.append(loss_dict_b["loss_cls"])
         l1_list.append(loss_dict_b["loss_l1"])
         giou_list.append(loss_dict_b["loss_giou"])
+        recovery_cls_list.append(loss_dict_b.get("recovery_loss_cls", torch.tensor(0.0, device=device)))
+        recovery_iou_list.append(loss_dict_b.get("recovery_box_iou_mean", torch.tensor(0.0, device=device)))
         iou_list.append(torch.tensor(stats_b["iou"], device=device))
         score_list.append(torch.tensor(stats_b["score"], device=device))
         score_tgt_list.append(torch.tensor(stats_b["score_tgt"], device=device))
@@ -2444,6 +2498,8 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
         "loss_cls": torch.stack(cls_list).mean(),
         "loss_l1": torch.stack(l1_list).mean(),
         "loss_giou": torch.stack(giou_list).mean(),
+        "recovery_loss_cls": torch.stack(recovery_cls_list).mean(),
+        "recovery_box_iou_mean": torch.stack(recovery_iou_list).mean(),
     }
     stats = {
         "iou": float(torch.stack(iou_list).mean().item()),
@@ -2451,6 +2507,8 @@ def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train
         "score_tgt": float(torch.stack(score_tgt_list).mean().item()),
         "alpha": float(torch.stack(alpha_list).mean().item()),
         "final_confidence": float(torch.stack(final_conf_list).mean().item()),
+        "recovery_cls": float(torch.stack(recovery_cls_list).mean().item()),
+        "recovery_iou": float(torch.stack(recovery_iou_list).mean().item()),
         "seq_len": float(torch.stack(seq_len_list).mean().item()),
         "state_norm": 0.0,
         "teacher_force_prob": float(torch.stack(tf_prob_list).mean().item()),
@@ -2510,6 +2568,8 @@ def train_one_epoch(
     cls_meter = AverageMeter("cls")
     l1_meter = AverageMeter("l1")
     giou_meter = AverageMeter("giou")
+    recovery_cls_meter = AverageMeter("recovery_cls")
+    recovery_iou_meter = AverageMeter("recovery_iou")
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
@@ -2564,6 +2624,8 @@ def train_one_epoch(
         cls_meter.update(loss_dict["loss_cls"].item(), 1)
         l1_meter.update(loss_dict["loss_l1"].item(), 1)
         giou_meter.update(loss_dict["loss_giou"].item(), 1)
+        recovery_cls_meter.update(loss_dict.get("recovery_loss_cls", torch.tensor(0.0)).item(), 1)
+        recovery_iou_meter.update(loss_dict.get("recovery_box_iou_mean", torch.tensor(0.0)).item(), 1)
         iou_meter.update(stats["iou"], 1)
         score_meter.update(stats["score"], 1)
         score_target_meter.update(stats["score_tgt"], 1)
@@ -2583,6 +2645,8 @@ def train_one_epoch(
             f"Cls {cls_meter.avg:.4f} | "
             f"L1 {l1_meter.avg:.4f} | "
             f"GIoU {giou_meter.avg:.4f} | "
+            f"RecoveryCls {recovery_cls_meter.avg:.4f} | "
+            f"RecoveryIoU {recovery_iou_meter.avg:.4f} | "
             f"IoU {iou_meter.avg:.4f} | "
             f"ScoreRaw {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
@@ -2645,6 +2709,8 @@ def train_one_epoch(
         "cls": cls_meter.avg,
         "l1": l1_meter.avg,
         "giou": giou_meter.avg,
+        "recovery_cls": recovery_cls_meter.avg,
+        "recovery_iou": recovery_iou_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
         "alpha": alpha_meter.avg,
@@ -2665,6 +2731,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
     cls_meter = AverageMeter("cls")
     l1_meter = AverageMeter("l1")
     giou_meter = AverageMeter("giou")
+    recovery_cls_meter = AverageMeter("recovery_cls")
+    recovery_iou_meter = AverageMeter("recovery_iou")
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
@@ -2702,6 +2770,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
         cls_meter.update(loss_dict["loss_cls"].item(), 1)
         l1_meter.update(loss_dict["loss_l1"].item(), 1)
         giou_meter.update(loss_dict["loss_giou"].item(), 1)
+        recovery_cls_meter.update(loss_dict.get("recovery_loss_cls", torch.tensor(0.0)).item(), 1)
+        recovery_iou_meter.update(loss_dict.get("recovery_box_iou_mean", torch.tensor(0.0)).item(), 1)
         iou_meter.update(stats["iou"], 1)
         score_meter.update(stats["score"], 1)
         score_target_meter.update(stats["score_tgt"], 1)
@@ -2718,6 +2788,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
             f"Cls {cls_meter.avg:.4f} | "
             f"L1 {l1_meter.avg:.4f} | "
             f"GIoU {giou_meter.avg:.4f} | "
+            f"RecoveryCls {recovery_cls_meter.avg:.4f} | "
+            f"RecoveryIoU {recovery_iou_meter.avg:.4f} | "
             f"IoU {iou_meter.avg:.4f} | "
             f"ScoreRaw {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
@@ -2753,6 +2825,8 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
         "cls": cls_meter.avg,
         "l1": l1_meter.avg,
         "giou": giou_meter.avg,
+        "recovery_cls": recovery_cls_meter.avg,
+        "recovery_iou": recovery_iou_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
         "alpha": alpha_meter.avg,
@@ -2918,12 +2992,16 @@ def init_empty_history() -> Dict[str, List[float]]:
         "train_score": [],
         "train_alpha": [],
         "train_final_confidence": [],
+        "train_recovery_cls": [],
+        "train_recovery_iou": [],
         "train_state_norm": [],
         "val_loss": [],
         "val_iou": [],
         "val_score": [],
         "val_alpha": [],
         "val_final_confidence": [],
+        "val_recovery_cls": [],
+        "val_recovery_iou": [],
         "val_state_norm": [],
         "online_val_mean_iou": [],
         "online_val_drift_rate": [],
@@ -3206,6 +3284,8 @@ def main():
         history["train_score"].append(train_stats["score"])
         history["train_alpha"].append(train_stats["alpha"])
         history["train_final_confidence"].append(train_stats["final_confidence"])
+        history["train_recovery_cls"].append(train_stats["recovery_cls"])
+        history["train_recovery_iou"].append(train_stats["recovery_iou"])
         history["train_state_norm"].append(train_stats["state_norm"])
 
         history["val_loss"].append(val_stats["loss"])
@@ -3213,6 +3293,8 @@ def main():
         history["val_score"].append(val_stats["score"])
         history["val_alpha"].append(val_stats["alpha"])
         history["val_final_confidence"].append(val_stats["final_confidence"])
+        history["val_recovery_cls"].append(val_stats["recovery_cls"])
+        history["val_recovery_iou"].append(val_stats["recovery_iou"])
         history["val_state_norm"].append(val_stats["state_norm"])
 
         history["online_val_mean_iou"].append(online_val_stats["mean_iou"])
@@ -3244,6 +3326,8 @@ def main():
             f"ScoreRaw {train_stats['score']:.4f} | "
             f"Alpha {train_stats['alpha']:.4f} | "
             f"FinalConf {train_stats['final_confidence']:.4f} | "
+            f"RecoveryCls {train_stats['recovery_cls']:.4f} | "
+            f"RecoveryIoU {train_stats['recovery_iou']:.4f} | "
             f"TFProb {train_stats['teacher_force_prob']:.3f}"
         )
         print(
@@ -3251,7 +3335,9 @@ def main():
             f"IoU {val_stats['iou']:.4f} | "
             f"ScoreRaw {val_stats['score']:.4f} | "
             f"Alpha {val_stats['alpha']:.4f} | "
-            f"FinalConf {val_stats['final_confidence']:.4f}"
+            f"FinalConf {val_stats['final_confidence']:.4f} | "
+            f"RecoveryCls {val_stats['recovery_cls']:.4f} | "
+            f"RecoveryIoU {val_stats['recovery_iou']:.4f}"
         )
         print(
             f"[Online Val | FULL VIDEO] MeanIoU {online_val_stats['mean_iou']:.4f} | "

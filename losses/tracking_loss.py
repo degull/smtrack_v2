@@ -1,5 +1,3 @@
-# losses/tracking_loss.py
-
 from __future__ import annotations
 
 import os
@@ -25,29 +23,33 @@ class TrackingLoss(nn.Module):
     """
     Tracking loss for SMTrack-SAIR.
 
-    Inputs:
-        pred_boxes   : [B, 4] normalized cxcywh
-        pred_scores  : [B, 1] logits (quality/objectness logits)
-        target_boxes : [B, 4] normalized cxcywh
-        target_scores: [B, 1] or [B], optional
+    Main branch inputs:
+        pred_boxes    : [B, 4] normalized cxcywh
+        pred_scores   : [B, 1] logits
+        target_boxes  : [B, 4] normalized cxcywh
+        target_scores : [B, 1] or [B], optional
 
-    Loss terms:
-        - cls:      BCEWithLogits(pred_scores, target_scores)
-        - score:    L1(sigmoid(pred_scores), target_scores) or optional disabled
-        - l1/huber: regression loss between pred_boxes and target_boxes
-        - giou:     1 - matched GIoU
+    Recovery branch inputs (optional):
+        recovery_boxes   : [B, 4]
+        recovery_scores  : [B, 1]
+        recovery_targets : usually same GT target_boxes / target_scores
+
+    Main loss terms:
+        - cls
+        - score
+        - l1 / smooth_l1
+        - giou
+
+    Recovery loss terms:
+        - recovery cls
+        - recovery score
+        - recovery l1 / smooth_l1
+        - recovery giou
 
     Final:
         total =
-            cls_w   * cls_loss +
-            score_w * score_loss +
-            l1_w    * l1_loss +
-            giou_w  * giou_loss
-
-    Notes:
-        - target_scores should ideally be IoU-quality targets from train.py
-        - if target_scores is None, default is all-ones
-        - temporal loss is handled in train.py, not here
+            main losses
+            + recovery weights * recovery losses
     """
 
     def __init__(
@@ -56,10 +58,17 @@ class TrackingLoss(nn.Module):
         score_loss_weight: float = 2.0,
         l1_loss_weight: float = 5.0,
         giou_loss_weight: float = 2.0,
+
+        recovery_cls_loss_weight: float = 1.0,
+        recovery_score_loss_weight: float = 1.0,
+        recovery_l1_loss_weight: float = 5.0,
+        recovery_giou_loss_weight: float = 2.0,
+
         cls_pos_weight: Optional[float] = None,
         reduction: str = "mean",
         use_score_reg_loss: bool = True,
-        box_loss_type: str = "l1",  # l1 | smooth_l1
+        use_recovery_score_reg_loss: bool = True,
+        box_loss_type: str = "l1",   # l1 | smooth_l1
         smooth_l1_beta: float = 0.05,
         clamp_boxes_to_unit: bool = True,
     ) -> None:
@@ -74,9 +83,15 @@ class TrackingLoss(nn.Module):
         self.score_loss_weight = float(score_loss_weight)
         self.l1_loss_weight = float(l1_loss_weight)
         self.giou_loss_weight = float(giou_loss_weight)
-        self.reduction = reduction
 
+        self.recovery_cls_loss_weight = float(recovery_cls_loss_weight)
+        self.recovery_score_loss_weight = float(recovery_score_loss_weight)
+        self.recovery_l1_loss_weight = float(recovery_l1_loss_weight)
+        self.recovery_giou_loss_weight = float(recovery_giou_loss_weight)
+
+        self.reduction = reduction
         self.use_score_reg_loss = bool(use_score_reg_loss)
+        self.use_recovery_score_reg_loss = bool(use_recovery_score_reg_loss)
         self.box_loss_type = str(box_loss_type)
         self.smooth_l1_beta = float(smooth_l1_beta)
         self.clamp_boxes_to_unit = bool(clamp_boxes_to_unit)
@@ -193,28 +208,12 @@ class TrackingLoss(nn.Module):
         iou = matched_box_iou(pred_xyxy, target_xyxy)
         return iou
 
-    # -----------------------------------------------------
-    # forward
-    # -----------------------------------------------------
-    def forward(
+    def _validate_main_inputs(
         self,
         pred_boxes: torch.Tensor,
         pred_scores: torch.Tensor,
         target_boxes: torch.Tensor,
-        target_scores: Optional[torch.Tensor] = None,
-        return_aux: bool = False,
-    ):
-        """
-        Args:
-            pred_boxes   : [B, 4]
-            pred_scores  : [B, 1] logits
-            target_boxes : [B, 4]
-            target_scores: [B, 1] or [B], optional
-
-        Returns:
-            total_loss
-            aux dict (optional)
-        """
+    ) -> None:
         if not isinstance(pred_boxes, torch.Tensor):
             raise TypeError(f"pred_boxes must be torch.Tensor, got {type(pred_boxes)}")
         if not isinstance(pred_scores, torch.Tensor):
@@ -243,12 +242,26 @@ class TrackingLoss(nn.Module):
         if not torch.isfinite(target_boxes).all():
             raise ValueError("target_boxes contains non-finite values")
 
+    def _compute_single_branch_loss(
+        self,
+        *,
+        pred_boxes: torch.Tensor,
+        pred_scores: torch.Tensor,
+        target_boxes: torch.Tensor,
+        target_scores: Optional[torch.Tensor],
+        use_score_reg_loss: bool,
+        cls_w: float,
+        score_w: float,
+        l1_w: float,
+        giou_w: float,
+        prefix: str,
+    ) -> tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         target_scores = self._prepare_target_scores(pred_scores, target_scores)
         pred_boxes, target_boxes = self._prepare_boxes(pred_boxes, target_boxes)
 
         cls_loss = self._compute_cls_loss(pred_scores, target_scores)
 
-        if self.use_score_reg_loss:
+        if use_score_reg_loss:
             score_loss = self._compute_score_reg_loss(pred_scores, target_scores)
         else:
             score_loss = pred_scores.new_zeros(())
@@ -256,27 +269,152 @@ class TrackingLoss(nn.Module):
         box_reg_loss = self._compute_box_reg_loss(pred_boxes, target_boxes)
         giou_loss = self._compute_giou_loss(pred_boxes, target_boxes)
 
-        total_loss = (
-            self.cls_loss_weight * cls_loss
-            + self.score_loss_weight * score_loss
-            + self.l1_loss_weight * box_reg_loss
-            + self.giou_loss_weight * giou_loss
+        total = (
+            cls_w * cls_loss
+            + score_w * score_loss
+            + l1_w * box_reg_loss
+            + giou_w * giou_loss
         )
 
+        with torch.no_grad():
+            pred_quality = pred_scores.sigmoid()
+            box_iou = self._compute_box_iou(pred_boxes, target_boxes)
+
+            aux = {
+                f"{prefix}loss_total": total.detach(),
+                f"{prefix}loss_cls": cls_loss.detach(),
+                f"{prefix}loss_score": score_loss.detach(),
+                f"{prefix}loss_l1": box_reg_loss.detach(),
+                f"{prefix}loss_giou": giou_loss.detach(),
+                f"{prefix}pred_quality_mean": pred_quality.mean().detach(),
+                f"{prefix}target_score_mean": target_scores.mean().detach(),
+                f"{prefix}box_iou_mean": box_iou.mean().detach(),
+            }
+
+        return total, aux
+
+    # -----------------------------------------------------
+    # forward
+    # -----------------------------------------------------
+    def forward(
+        self,
+        pred_boxes: torch.Tensor,
+        pred_scores: torch.Tensor,
+        target_boxes: torch.Tensor,
+        target_scores: Optional[torch.Tensor] = None,
+
+        recovery_boxes: Optional[torch.Tensor] = None,
+        recovery_scores: Optional[torch.Tensor] = None,
+        recovery_target_boxes: Optional[torch.Tensor] = None,
+        recovery_target_scores: Optional[torch.Tensor] = None,
+
+        return_aux: bool = False,
+    ):
+        """
+        Args:
+            pred_boxes            : [B, 4]
+            pred_scores           : [B, 1] logits
+            target_boxes          : [B, 4]
+            target_scores         : [B, 1] or [B], optional
+
+            recovery_boxes        : [B, 4], optional
+            recovery_scores       : [B, 1], optional
+            recovery_target_boxes : [B, 4], optional (default=target_boxes)
+            recovery_target_scores: [B, 1] or [B], optional (default=target_scores)
+
+        Returns:
+            total_loss
+            aux dict (optional)
+        """
+        self._validate_main_inputs(pred_boxes, pred_scores, target_boxes)
+
+        main_total, main_aux = self._compute_single_branch_loss(
+            pred_boxes=pred_boxes,
+            pred_scores=pred_scores,
+            target_boxes=target_boxes,
+            target_scores=target_scores,
+            use_score_reg_loss=self.use_score_reg_loss,
+            cls_w=self.cls_loss_weight,
+            score_w=self.score_loss_weight,
+            l1_w=self.l1_loss_weight,
+            giou_w=self.giou_loss_weight,
+            prefix="",
+        )
+
+        total_loss = main_total
+        aux: Dict[str, torch.Tensor] = {}
+        aux.update(main_aux)
+
+        # -------------------------------------------------
+        # Recovery branch loss
+        # -------------------------------------------------
+        has_recovery = (recovery_boxes is not None) and (recovery_scores is not None)
+
+        if has_recovery:
+            if recovery_target_boxes is None:
+                recovery_target_boxes = target_boxes
+            if recovery_target_scores is None:
+                recovery_target_scores = target_scores
+
+            if not isinstance(recovery_boxes, torch.Tensor):
+                raise TypeError(f"recovery_boxes must be torch.Tensor, got {type(recovery_boxes)}")
+            if not isinstance(recovery_scores, torch.Tensor):
+                raise TypeError(f"recovery_scores must be torch.Tensor, got {type(recovery_scores)}")
+
+            if recovery_boxes.dim() != 2 or recovery_boxes.shape[-1] != 4:
+                raise ValueError(f"recovery_boxes must be [B,4], got {list(recovery_boxes.shape)}")
+            if recovery_scores.dim() != 2 or recovery_scores.shape[-1] != 1:
+                raise ValueError(f"recovery_scores must be [B,1], got {list(recovery_scores.shape)}")
+
+            if recovery_boxes.shape[0] != target_boxes.shape[0]:
+                raise ValueError(
+                    f"Batch mismatch: recovery_boxes={list(recovery_boxes.shape)}, "
+                    f"target_boxes={list(target_boxes.shape)}"
+                )
+            if recovery_scores.shape[0] != target_boxes.shape[0]:
+                raise ValueError(
+                    f"Batch mismatch: recovery_scores={list(recovery_scores.shape)}, "
+                    f"target_boxes={list(target_boxes.shape)}"
+                )
+
+            if not torch.isfinite(recovery_boxes).all():
+                raise ValueError("recovery_boxes contains non-finite values")
+            if not torch.isfinite(recovery_scores).all():
+                raise ValueError("recovery_scores contains non-finite values")
+
+            recovery_total, recovery_aux = self._compute_single_branch_loss(
+                pred_boxes=recovery_boxes,
+                pred_scores=recovery_scores,
+                target_boxes=recovery_target_boxes,
+                target_scores=recovery_target_scores,
+                use_score_reg_loss=self.use_recovery_score_reg_loss,
+                cls_w=self.recovery_cls_loss_weight,
+                score_w=self.recovery_score_loss_weight,
+                l1_w=self.recovery_l1_loss_weight,
+                giou_w=self.recovery_giou_loss_weight,
+                prefix="recovery_",
+            )
+
+            total_loss = total_loss + recovery_total
+            aux.update(recovery_aux)
+        else:
+            if return_aux:
+                zero = total_loss.detach() * 0.0
+                aux.update(
+                    {
+                        "recovery_loss_total": zero,
+                        "recovery_loss_cls": zero,
+                        "recovery_loss_score": zero,
+                        "recovery_loss_l1": zero,
+                        "recovery_loss_giou": zero,
+                        "recovery_pred_quality_mean": zero,
+                        "recovery_target_score_mean": zero,
+                        "recovery_box_iou_mean": zero,
+                    }
+                )
+
         if return_aux:
-            with torch.no_grad():
-                pred_quality = pred_scores.sigmoid()
-                box_iou = self._compute_box_iou(pred_boxes, target_boxes)
-                aux: Dict[str, torch.Tensor] = {
-                    "loss_total": total_loss.detach(),
-                    "loss_cls": cls_loss.detach(),
-                    "loss_score": score_loss.detach(),
-                    "loss_l1": box_reg_loss.detach(),
-                    "loss_giou": giou_loss.detach(),
-                    "pred_quality_mean": pred_quality.mean().detach(),
-                    "target_score_mean": target_scores.mean().detach(),
-                    "box_iou_mean": box_iou.mean().detach(),
-                }
+            aux["loss_total"] = total_loss.detach()
             return total_loss, aux
 
         return total_loss
@@ -288,9 +426,16 @@ def build_tracking_loss_from_config(cfg) -> TrackingLoss:
         score_loss_weight=float(getattr(cfg.train, "score_loss_weight", 2.0)),
         l1_loss_weight=float(getattr(cfg.train, "l1_loss_weight", 5.0)),
         giou_loss_weight=float(getattr(cfg.train, "giou_loss_weight", 2.0)),
+
+        recovery_cls_loss_weight=float(getattr(cfg.train, "recovery_cls_loss_weight", 1.0)),
+        recovery_score_loss_weight=float(getattr(cfg.train, "recovery_score_loss_weight", 1.0)),
+        recovery_l1_loss_weight=float(getattr(cfg.train, "recovery_l1_loss_weight", 5.0)),
+        recovery_giou_loss_weight=float(getattr(cfg.train, "recovery_giou_loss_weight", 2.0)),
+
         cls_pos_weight=None,
         reduction="mean",
         use_score_reg_loss=bool(getattr(cfg.train, "use_score_reg_loss", True)),
+        use_recovery_score_reg_loss=bool(getattr(cfg.train, "use_recovery_score_reg_loss", True)),
         box_loss_type=str(getattr(cfg.train, "box_loss_type", "l1")),
         smooth_l1_beta=float(getattr(cfg.train, "smooth_l1_beta", 0.05)),
         clamp_boxes_to_unit=bool(getattr(cfg.train, "clamp_boxes_to_unit", True)),
@@ -315,6 +460,9 @@ if __name__ == "__main__":
     pred_boxes = torch.rand(B, 4)
     pred_scores = torch.randn(B, 1)
 
+    recovery_boxes = torch.rand(B, 4)
+    recovery_scores = torch.randn(B, 1)
+
     target_boxes = torch.rand(B, 4)
     target_scores = torch.rand(B, 1)
 
@@ -323,19 +471,28 @@ if __name__ == "__main__":
         pred_scores=pred_scores,
         target_boxes=target_boxes,
         target_scores=target_scores,
+        recovery_boxes=recovery_boxes,
+        recovery_scores=recovery_scores,
+        recovery_target_boxes=target_boxes,
+        recovery_target_scores=target_scores,
         return_aux=True,
     )
 
     print("=== TrackingLoss Test ===")
-    print("pred_boxes         :", pred_boxes.shape)
-    print("pred_scores        :", pred_scores.shape)
-    print("target_boxes       :", target_boxes.shape)
-    print("target_scores      :", target_scores.shape)
-    print("total_loss         :", float(total_loss.item()))
-    print("loss_cls           :", float(aux["loss_cls"].item()))
-    print("loss_score         :", float(aux["loss_score"].item()))
-    print("loss_l1            :", float(aux["loss_l1"].item()))
-    print("loss_giou          :", float(aux["loss_giou"].item()))
-    print("pred_quality_mean  :", float(aux["pred_quality_mean"].item()))
-    print("target_score_mean  :", float(aux["target_score_mean"].item()))
-    print("box_iou_mean       :", float(aux["box_iou_mean"].item()))
+    print("pred_boxes                  :", pred_boxes.shape)
+    print("pred_scores                 :", pred_scores.shape)
+    print("recovery_boxes              :", recovery_boxes.shape)
+    print("recovery_scores             :", recovery_scores.shape)
+    print("target_boxes                :", target_boxes.shape)
+    print("target_scores               :", target_scores.shape)
+    print("total_loss                  :", float(total_loss.item()))
+    print("loss_cls                    :", float(aux["loss_cls"].item()))
+    print("loss_score                  :", float(aux["loss_score"].item()))
+    print("loss_l1                     :", float(aux["loss_l1"].item()))
+    print("loss_giou                   :", float(aux["loss_giou"].item()))
+    print("recovery_loss_cls           :", float(aux["recovery_loss_cls"].item()))
+    print("recovery_loss_score         :", float(aux["recovery_loss_score"].item()))
+    print("recovery_loss_l1            :", float(aux["recovery_loss_l1"].item()))
+    print("recovery_loss_giou          :", float(aux["recovery_loss_giou"].item()))
+    print("box_iou_mean                :", float(aux["box_iou_mean"].item()))
+    print("recovery_box_iou_mean       :", float(aux["recovery_box_iou_mean"].item()))

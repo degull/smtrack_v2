@@ -1,5 +1,3 @@
-# models/smtrack_sair.py
-
 from __future__ import annotations
 import os
 import sys
@@ -18,6 +16,7 @@ from models.sasm_backbone import build_sasm_backbone_from_config
 from models.sa_assm import build_sa_assm_from_config
 from models.air import build_air_from_config
 from models.box_head import build_box_head_from_config
+from models.recovery_head import build_recovery_head_from_config
 
 
 TensorOrNoneList = Optional[Sequence[Optional[torch.Tensor]]]
@@ -35,6 +34,7 @@ class SMTrackSAIR(nn.Module):
             -> SA-ASSM (optional relational refinement)
             -> AIR (optional adaptive blending between backbone/refine branches)
             -> BoxHead
+            -> RecoveryHead (parallel branch, optional)
 
     Supported template inputs:
         1) Single template
@@ -57,17 +57,21 @@ class SMTrackSAIR(nn.Module):
 
     Outputs (forward):
         {
-            "pred_boxes":  [B, 4],
-            "pred_scores": [B, 1],
-            "h_next_list": list[tensor],
+            "pred_boxes":       [B, 4],
+            "pred_scores":      [B, 1],
+            "recovery_boxes":   [B, 4] (optional if use_recovery_head=False -> fallback to pred_boxes)
+            "recovery_scores":  [B, 1] (optional if use_recovery_head=False -> fallback to pred_scores)
+            "h_next_list":      list[tensor],
         }
 
     Outputs (forward_sequence):
         {
-            "pred_boxes_seq":   [B, Ts, 4],
-            "pred_scores_seq":  [B, Ts, 1],
-            "h_next_list":      final state list,
-            "step_outputs":     list of per-step outputs,
+            "pred_boxes_seq":      [B, Ts, 4],
+            "pred_scores_seq":     [B, Ts, 1],
+            "recovery_boxes_seq":  [B, Ts, 4],
+            "recovery_scores_seq": [B, Ts, 1],
+            "h_next_list":         final state list,
+            "step_outputs":        list of per-step outputs,
         }
     """
 
@@ -82,6 +86,7 @@ class SMTrackSAIR(nn.Module):
         self.use_tgsn = bool(getattr(cfg.model, "use_tgsn", True))
         self.use_sa_assm = bool(getattr(cfg.model, "use_sa_assm", True))
         self.use_air = bool(getattr(cfg.model, "use_air", True))
+        self.use_recovery_head = bool(getattr(cfg.model, "use_recovery_head", True))
 
         # multi-template aggregation mode: mean | first | last
         self.template_fusion = str(getattr(cfg.model, "template_fusion", "mean")).lower()
@@ -92,6 +97,7 @@ class SMTrackSAIR(nn.Module):
         self.sa_assm = build_sa_assm_from_config(cfg) if self.use_sa_assm else None
         self.air = build_air_from_config(cfg) if self.use_air else None
         self.box_head = build_box_head_from_config(cfg)
+        self.recovery_head = build_recovery_head_from_config(cfg) if self.use_recovery_head else None
 
     def init_state_list(
         self,
@@ -344,9 +350,24 @@ class SMTrackSAIR(nn.Module):
             return_aux=True,
         )
 
+        # --------------------------------------------------
+        # 7) Recovery Head (parallel branch)
+        # --------------------------------------------------
+        if self.use_recovery_head and self.recovery_head is not None:
+            recovery_boxes, recovery_scores, recovery_aux = self.recovery_head(
+                air_out,
+                return_aux=True,
+            )
+        else:
+            recovery_boxes = pred_boxes
+            recovery_scores = pred_scores
+            recovery_aux = None
+
         output: Dict[str, Any] = {
             "pred_boxes": pred_boxes,
             "pred_scores": pred_scores,
+            "recovery_boxes": recovery_boxes,
+            "recovery_scores": recovery_scores,
             "h_next_list": h_next_list,
         }
 
@@ -368,6 +389,7 @@ class SMTrackSAIR(nn.Module):
                     "sa_assm_aux": sa_assm_aux,
                     "air_aux": air_aux,
                     "box_aux": box_aux,
+                    "recovery_aux": recovery_aux,
                 }
             )
 
@@ -396,10 +418,12 @@ class SMTrackSAIR(nn.Module):
 
         Returns:
             {
-                "pred_boxes_seq":  [B,Ts,4],
-                "pred_scores_seq": [B,Ts,1],
-                "h_next_list": final state list,
-                "step_outputs": list[dict] (optional/detail)
+                "pred_boxes_seq":      [B,Ts,4],
+                "pred_scores_seq":     [B,Ts,1],
+                "recovery_boxes_seq":  [B,Ts,4],
+                "recovery_scores_seq": [B,Ts,1],
+                "h_next_list":         final state list,
+                "step_outputs":        list[dict] (optional/detail)
             }
         """
         self._validate_template_input(template)
@@ -416,6 +440,8 @@ class SMTrackSAIR(nn.Module):
         step_outputs: List[Dict[str, Any]] = []
         pred_boxes_list: List[torch.Tensor] = []
         pred_scores_list: List[torch.Tensor] = []
+        recovery_boxes_list: List[torch.Tensor] = []
+        recovery_scores_list: List[torch.Tensor] = []
 
         state_list = h_prev_list
         prev_box_step = prev_box
@@ -433,6 +459,9 @@ class SMTrackSAIR(nn.Module):
 
             pred_boxes_list.append(out_t["pred_boxes"])
             pred_scores_list.append(out_t["pred_scores"])
+            recovery_boxes_list.append(out_t["recovery_boxes"])
+            recovery_scores_list.append(out_t["recovery_scores"])
+
             state_list = out_t["h_next_list"]
             prev_box_step = out_t["pred_boxes"].detach()
 
@@ -447,12 +476,16 @@ class SMTrackSAIR(nn.Module):
 
             step_outputs.append(out_t)
 
-        pred_boxes_seq = torch.stack(pred_boxes_list, dim=1)    # [B,Ts,4]
-        pred_scores_seq = torch.stack(pred_scores_list, dim=1)  # [B,Ts,1]
+        pred_boxes_seq = torch.stack(pred_boxes_list, dim=1)         # [B,Ts,4]
+        pred_scores_seq = torch.stack(pred_scores_list, dim=1)       # [B,Ts,1]
+        recovery_boxes_seq = torch.stack(recovery_boxes_list, dim=1) # [B,Ts,4]
+        recovery_scores_seq = torch.stack(recovery_scores_list, dim=1) # [B,Ts,1]
 
         output: Dict[str, Any] = {
             "pred_boxes_seq": pred_boxes_seq,
             "pred_scores_seq": pred_scores_seq,
+            "recovery_boxes_seq": recovery_boxes_seq,
+            "recovery_scores_seq": recovery_scores_seq,
             "h_next_list": state_list,
         }
 
@@ -466,6 +499,7 @@ class SMTrackSAIR(nn.Module):
             f"use_tgsn={self.use_tgsn}, "
             f"use_sa_assm={self.use_sa_assm}, "
             f"use_air={self.use_air}, "
+            f"use_recovery_head={self.use_recovery_head}, "
             f"template_fusion={self.template_fusion}, "
             f"embed_dim={self.embed_dim}, "
             f"hidden_dim={self.hidden_dim}, "
@@ -514,16 +548,26 @@ if __name__ == "__main__":
     print("air out              :", out1["air_out"].shape)
     print("pred_boxes           :", out1["pred_boxes"].shape)
     print("pred_scores          :", out1["pred_scores"].shape)
+    print("recovery_boxes       :", out1["recovery_boxes"].shape)
+    print("recovery_scores      :", out1["recovery_scores"].shape)
     print("template grid        :", out1["template_grid"])
     print("search grid          :", out1["search_grid"])
     print("temporal_ref         :", None if out1["temporal_ref"] is None else out1["temporal_ref"].shape)
     print("num hidden states    :", len(out1["h_next_list"]))
 
-    out2 = model(template, search, h_prev_list=out1["h_next_list"], prev_box=out1["pred_boxes"].detach(), return_aux=True)
+    out2 = model(
+        template,
+        search,
+        h_prev_list=out1["h_next_list"],
+        prev_box=out1["pred_boxes"].detach(),
+        return_aux=True,
+    )
 
     print("\n=== SMTrack-SAIR Test: Case 2 (reuse prev state) ===")
     print("pred_boxes           :", out2["pred_boxes"].shape)
     print("pred_scores          :", out2["pred_scores"].shape)
+    print("recovery_boxes       :", out2["recovery_boxes"].shape)
+    print("recovery_scores      :", out2["recovery_scores"].shape)
     print("temporal_ref         :", None if out2["temporal_ref"] is None else out2["temporal_ref"].shape)
     print("num hidden states    :", len(out2["h_next_list"]))
 
@@ -546,6 +590,8 @@ if __name__ == "__main__":
     print("template tokens      :", out3["template_tokens"].shape)
     print("pred_boxes           :", out3["pred_boxes"].shape)
     print("pred_scores          :", out3["pred_scores"].shape)
+    print("recovery_boxes       :", out3["recovery_boxes"].shape)
+    print("recovery_scores      :", out3["recovery_scores"].shape)
     print("template grid        :", out3["template_grid"])
     print("search grid          :", out3["search_grid"])
 
@@ -573,4 +619,6 @@ if __name__ == "__main__":
     print("search_seq input     :", search_seq.shape)
     print("pred_boxes_seq       :", out4["pred_boxes_seq"].shape)
     print("pred_scores_seq      :", out4["pred_scores_seq"].shape)
+    print("recovery_boxes_seq   :", out4["recovery_boxes_seq"].shape)
+    print("recovery_scores_seq  :", out4["recovery_scores_seq"].shape)
     print("num hidden states    :", len(out4["h_next_list"]))
