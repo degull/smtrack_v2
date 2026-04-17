@@ -1,12 +1,10 @@
-# ver2 train&infer 1:1 matching
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
@@ -15,44 +13,22 @@ if ROOT not in sys.path:
 import cv2
 import numpy as np
 import torch
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from configs.default import get_config
-from datasets.transforms import build_eval_transforms
 from models.smtrack_sair import build_smtrack_sair_from_config
-from utils.bbox_ops import box_cxcywh_to_xyxy, box_xywh_to_xyxy, matched_box_iou
+from tools.tracking_step import (
+    ensure_pil_rgb,
+    preprocess_crop_to_model_tensor,
+    sample_target,
+    tracking_step,
+    xywh_to_xyxy_np,
+)
+from utils.bbox_ops import box_xywh_to_xyxy, matched_box_iou
 from utils.misc import ensure_dir, get_device
 
 
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
-
-
-def ensure_pil_rgb(img: Image.Image) -> Image.Image:
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-    return img
-
-
-def open_image_rgb(path: str) -> Image.Image:
-    return Image.open(path).convert("RGB")
-
-
-def cfg_get(cfg: Any, path: str, default: Any) -> Any:
-    cur = cfg
-    for key in path.split("."):
-        if hasattr(cur, key):
-            cur = getattr(cur, key)
-        else:
-            return default
-    return cur
-
-
-def resolve_test_param(cli_value: Any, code_default: Any, cfg: Any, cfg_path: str):
-    if cli_value is not None:
-        return cli_value
-    if code_default is not None:
-        return code_default
-    return cfg_get(cfg, cfg_path, None)
 
 
 def list_image_files(seq_dir: str) -> List[str]:
@@ -82,8 +58,61 @@ def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
 
     if len(boxes) == 0:
         return None
-
     return np.array(boxes, dtype=np.float32)
+
+
+def sanitize_box_xywh(
+    box_xywh: np.ndarray,
+    img_w: int,
+    img_h: int,
+    min_size: float = 4.0,
+) -> np.ndarray:
+    x, y, w, h = box_xywh.astype(np.float32)
+    w = max(float(w), min_size)
+    h = max(float(h), min_size)
+    x = np.clip(x, 0, max(0.0, img_w - w))
+    y = np.clip(y, 0, max(0.0, img_h - h))
+    return np.array([x, y, w, h], dtype=np.float32)
+
+
+def draw_frame_result(
+    image: Image.Image,
+    pred_box_xywh: np.ndarray,
+    gt_box_xywh: Optional[np.ndarray],
+    frame_id: int,
+    score_raw: float,
+    final_conf: float,
+    update_alpha: float,
+    reason: str,
+    save_path: str,
+) -> None:
+    image = ensure_pil_rgb(image)
+    import PIL.ImageDraw as ImageDraw
+
+    draw = ImageDraw.Draw(image)
+
+    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
+    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
+
+    if gt_box_xywh is not None:
+        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
+        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
+
+        pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
+        gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
+        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+            f"IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
+        )
+    else:
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+            f"alpha={update_alpha:.3f} | {reason}"
+        )
+
+    draw.text((5, 5), text, fill=(255, 255, 0))
+    image.save(save_path)
 
 
 def save_video_from_frames(frame_paths: List[str], save_path: str, fps: int = 15) -> None:
@@ -109,367 +138,44 @@ def save_video_from_frames(frame_paths: List[str], save_path: str, fps: int = 15
     writer.release()
 
 
-def clip_box_xyxy_np(box: np.ndarray, w: int, h: int) -> np.ndarray:
-    x1, y1, x2, y2 = box.astype(np.float32)
-    x1 = np.clip(x1, 0, max(0, w - 1))
-    y1 = np.clip(y1, 0, max(0, h - 1))
-    x2 = np.clip(x2, 0, max(0, w - 1))
-    y2 = np.clip(y2, 0, max(0, h - 1))
-    if x2 < x1:
-        x1, x2 = x2, x1
-    if y2 < y1:
-        y1, y2 = y2, y1
-    return np.array([x1, y1, x2, y2], dtype=np.float32)
-
-
-def xywh_to_xyxy_np(box: np.ndarray) -> np.ndarray:
-    x, y, w, h = box.astype(np.float32)
-    return np.array([x, y, x + w, y + h], dtype=np.float32)
-
-
-def xyxy_to_xywh_np(box: np.ndarray) -> np.ndarray:
-    x1, y1, x2, y2 = box.astype(np.float32)
-    return np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32)
-
-
-def box_center_xywh_np(box: np.ndarray) -> Tuple[float, float]:
-    x, y, w, h = box.astype(np.float32)
-    return float(x + 0.5 * w), float(y + 0.5 * h)
-
-
-def cxcywh_norm_to_xyxy_pixel(box_cxcywh: torch.Tensor, size: int) -> np.ndarray:
-    box_xyxy = box_cxcywh_to_xyxy(box_cxcywh.unsqueeze(0)).squeeze(0) * size
-    return box_xyxy.detach().cpu().numpy().astype(np.float32)
-
-
-def sanitize_box_xywh(
-    box_xywh: np.ndarray,
-    img_w: int,
-    img_h: int,
-    min_size: float = 4.0,
-) -> np.ndarray:
-    box_xyxy = xywh_to_xyxy_np(box_xywh)
-    box_xyxy = clip_box_xyxy_np(box_xyxy, img_w, img_h)
-    box_xywh = xyxy_to_xywh_np(box_xyxy)
-
-    x, y, w, h = box_xywh.astype(np.float32)
-    w = max(float(w), min_size)
-    h = max(float(h), min_size)
-    x = np.clip(x, 0, max(0.0, img_w - w))
-    y = np.clip(y, 0, max(0.0, img_h - h))
-    return np.array([x, y, w, h], dtype=np.float32)
-
-
-def blend_boxes_xywh(prev_box: np.ndarray, new_box: np.ndarray, alpha: float) -> np.ndarray:
-    alpha = float(np.clip(alpha, 0.0, 1.0))
-    return (1.0 - alpha) * prev_box.astype(np.float32) + alpha * new_box.astype(np.float32)
-
-
-def clamp_box_size_relative(
-    box_xywh: np.ndarray,
-    ref_box_xywh: np.ndarray,
-    min_scale: float,
-    max_scale: float,
-    img_w: int,
-    img_h: int,
-) -> np.ndarray:
-    _, _, prev_w, prev_h = ref_box_xywh.astype(np.float32)
-    prev_w = max(prev_w, 1.0)
-    prev_h = max(prev_h, 1.0)
-
-    cx, cy = box_center_xywh_np(box_xywh)
-
-    min_w = prev_w * min_scale
-    max_w = prev_w * max_scale
-    min_h = prev_h * min_scale
-    max_h = prev_h * max_scale
-
-    w = float(np.clip(box_xywh[2], min_w, max_w))
-    h = float(np.clip(box_xywh[3], min_h, max_h))
-
-    x = cx - 0.5 * w
-    y = cy - 0.5 * h
-    out = np.array([x, y, w, h], dtype=np.float32)
-    return sanitize_box_xywh(out, img_w, img_h)
-
-
-def sample_target(
-    image: Image.Image,
-    bbox_xywh: np.ndarray,
-    search_area_factor: float,
-    output_size: int,
-) -> Tuple[Image.Image, Dict[str, float]]:
-    image = ensure_pil_rgb(image)
-    img_w, img_h = image.size
-    x, y, w, h = bbox_xywh.astype(np.float32)
-
-    cx = x + 0.5 * w
-    cy = y + 0.5 * h
-
-    crop_size = float(np.sqrt(max(w * h, 1.0)) * search_area_factor)
-    crop_size = max(crop_size, 2.0)
-
-    x1 = cx - crop_size / 2.0
-    y1 = cy - crop_size / 2.0
-    x2 = cx + crop_size / 2.0
-    y2 = cy + crop_size / 2.0
-
-    left_pad = int(max(0.0, -x1))
-    top_pad = int(max(0.0, -y1))
-    right_pad = int(max(0.0, x2 - img_w))
-    bottom_pad = int(max(0.0, y2 - img_h))
-
-    if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
-        img_np = np.array(image, dtype=np.uint8)
-        if img_np.ndim == 2:
-            img_np = np.stack([img_np, img_np, img_np], axis=-1)
-        elif img_np.ndim == 3 and img_np.shape[2] == 4:
-            img_np = img_np[:, :, :3]
-        elif img_np.ndim == 3 and img_np.shape[2] == 1:
-            img_np = np.repeat(img_np, 3, axis=2)
-
-        avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
-
-        padded = np.zeros(
-            (img_h + top_pad + bottom_pad, img_w + left_pad + right_pad, 3),
-            dtype=np.uint8,
-        )
-        padded[:] = avg_chans
-        padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
-        image_pad = Image.fromarray(padded, mode="RGB")
-    else:
-        image_pad = image
-
-    x1_pad = x1 + left_pad
-    y1_pad = y1 + top_pad
-    x2_pad = x2 + left_pad
-    y2_pad = y2 + top_pad
-
-    crop = image_pad.crop(
-        (
-            int(round(x1_pad)),
-            int(round(y1_pad)),
-            int(round(x2_pad)),
-            int(round(y2_pad)),
-        )
-    )
-    crop = ensure_pil_rgb(crop)
-    crop = crop.resize((output_size, output_size), Image.BILINEAR)
-
-    crop_info = {
-        "crop_x1": float(x1),
-        "crop_y1": float(y1),
-        "crop_x2": float(x2),
-        "crop_y2": float(y2),
-        "crop_size": float(crop_size),
-        "left_pad": float(left_pad),
-        "top_pad": float(top_pad),
-        "right_pad": float(right_pad),
-        "bottom_pad": float(bottom_pad),
-        "orig_w": float(img_w),
-        "orig_h": float(img_h),
-    }
-    return crop, crop_info
-
-
-def map_pred_box_to_original(
-    pred_box_norm_cxcywh: torch.Tensor,
-    crop_info: Dict[str, float],
-    crop_size_out: int,
-) -> np.ndarray:
-    pred_crop_xyxy = cxcywh_norm_to_xyxy_pixel(pred_box_norm_cxcywh, crop_size_out)
-
-    crop_x1 = crop_info["crop_x1"]
-    crop_y1 = crop_info["crop_y1"]
-    crop_x2 = crop_info["crop_x2"]
-    crop_y2 = crop_info["crop_y2"]
-    orig_w = int(crop_info["orig_w"])
-    orig_h = int(crop_info["orig_h"])
-
-    crop_w = max(crop_x2 - crop_x1, 1e-6)
-    crop_h = max(crop_y2 - crop_y1, 1e-6)
-
-    scale_x = crop_w / crop_size_out
-    scale_y = crop_h / crop_size_out
-
-    x1 = crop_x1 + pred_crop_xyxy[0] * scale_x
-    y1 = crop_y1 + pred_crop_xyxy[1] * scale_y
-    x2 = crop_x1 + pred_crop_xyxy[2] * scale_x
-    y2 = crop_y1 + pred_crop_xyxy[3] * scale_y
-
-    box_xyxy = clip_box_xyxy_np(np.array([x1, y1, x2, y2], dtype=np.float32), orig_w, orig_h)
-    return xyxy_to_xywh_np(box_xyxy)
-
-
-def box_xywh_to_crop_cxcywh_norm(
-    box_xywh: np.ndarray,
-    crop_info: Dict[str, float],
-) -> np.ndarray:
-    crop_x1 = crop_info["crop_x1"]
-    crop_y1 = crop_info["crop_y1"]
-    crop_size = max(float(crop_info["crop_size"]), 1e-6)
-
-    x, y, w, h = box_xywh.astype(np.float32)
-    cx = x + 0.5 * w
-    cy = y + 0.5 * h
-
-    cx_norm = (cx - crop_x1) / crop_size
-    cy_norm = (cy - crop_y1) / crop_size
-    w_norm = w / crop_size
-    h_norm = h / crop_size
-
-    out = np.array([cx_norm, cy_norm, w_norm, h_norm], dtype=np.float32)
-    return np.clip(out, 0.0, 1.0)
-
-
-def compute_motion_and_scale(
-    pred_box_xywh: np.ndarray,
-    prev_box_xywh: np.ndarray,
-    crop_info: Dict[str, float],
-) -> Dict[str, float]:
-    pred_cx, pred_cy = box_center_xywh_np(pred_box_xywh)
-    prev_cx, prev_cy = box_center_xywh_np(prev_box_xywh)
-
-    prev_w = max(float(prev_box_xywh[2]), 1.0)
-    prev_h = max(float(prev_box_xywh[3]), 1.0)
-    pred_w = max(float(pred_box_xywh[2]), 1.0)
-    pred_h = max(float(pred_box_xywh[3]), 1.0)
-
-    center_shift = math.sqrt((pred_cx - prev_cx) ** 2 + (pred_cy - prev_cy) ** 2)
-    scale_change_w = max(pred_w / prev_w, prev_w / pred_w)
-    scale_change_h = max(pred_h / prev_h, prev_h / pred_h)
-    scale_change = max(scale_change_w, scale_change_h)
-
-    return {
-        "center_shift": float(center_shift),
-        "scale_change": float(scale_change),
-        "crop_size": float(crop_info["crop_size"]),
-    }
-
-
-def compute_allowed_shift(
-    prev_box_xywh: np.ndarray,
-    crop_info: Dict[str, float],
-    max_center_shift_ratio: float,
-    max_center_shift_pixels: float,
-) -> float:
-    prev_w = max(float(prev_box_xywh[2]), 1.0)
-    prev_h = max(float(prev_box_xywh[3]), 1.0)
-    obj_scale = math.sqrt(prev_w * prev_h)
-
-    allowed_by_obj = obj_scale * float(max_center_shift_ratio)
-    allowed_by_crop = float(crop_info["crop_size"]) * 0.20
-    allowed = max(12.0, allowed_by_obj)
-    allowed = min(allowed, allowed_by_crop, max_center_shift_pixels)
-    return float(max(12.0, allowed))
-
-
-def confidence_to_alpha(
-    score: float,
-    low: float,
-    high: float,
-    alpha_low: float,
-    alpha_high: float,
-) -> float:
-    if score <= low:
-        return float(alpha_low)
-    if score >= high:
-        return float(alpha_high)
-    t = (score - low) / max(high - low, 1e-6)
-    return float(alpha_low + t * (alpha_high - alpha_low))
-
-
-def soft_motion_penalty(
-    center_shift: float,
-    allowed_shift: float,
-    scale_change: float,
-    max_scale_change: float,
-) -> float:
-    shift_ratio = center_shift / max(allowed_shift, 1e-6)
-    shift_penalty = 1.0 / (1.0 + max(0.0, shift_ratio - 1.0) * 2.0)
-
-    scale_ratio = scale_change / max(max_scale_change, 1e-6)
-    scale_penalty = 1.0 / (1.0 + max(0.0, scale_ratio - 1.0) * 2.0)
-
-    return float(np.clip(shift_penalty * scale_penalty, 0.05, 1.0))
-
-
-def edge_sticky(box_xywh: np.ndarray, img_w: int, img_h: int, edge_margin: float = 2.0) -> str:
-    x, y, w, h = box_xywh.astype(np.float32)
-    if x <= edge_margin:
-        return "left"
-    if y <= edge_margin:
-        return "top"
-    if x + w >= img_w - edge_margin:
-        return "right"
-    if y + h >= img_h - edge_margin:
-        return "bottom"
-    return ""
-
-
-def draw_frame_result(
-    image: Image.Image,
-    pred_box_xywh: np.ndarray,
-    gt_box_xywh: Optional[np.ndarray],
-    frame_id: int,
-    score: float,
-    save_path: str,
-    update_alpha: float,
-    reason: str,
-) -> None:
-    image = ensure_pil_rgb(image)
-    draw = ImageDraw.Draw(image)
-
-    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
-    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
-
-    if gt_box_xywh is not None:
-        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
-        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
-
-        pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
-        gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
-        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
-        text = f"Frame {frame_id:04d} | Score={score:.3f} | IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
-    else:
-        text = f"Frame {frame_id:04d} | Score={score:.3f} | alpha={update_alpha:.3f} | {reason}"
-
-    draw.text((5, 5), text, fill=(255, 255, 0))
-    image.save(save_path)
-
-
-class InferenceTracker:
-    def __init__(self, model, cfg, device: torch.device) -> None:
-        self.model = model
-        self.cfg = cfg
-        self.device = device
-
-        self.template_memory: List[torch.Tensor] = []
-        self.latest_template_pil: Optional[Image.Image] = None
-        self.h_prev_list = None
-        self.current_box_xywh: Optional[np.ndarray] = None
-        self.last_good_box_xywh: Optional[np.ndarray] = None
-        self.reject_streak = 0
-        self.accept_streak = 0
-
-    def make_template_tensor(self) -> torch.Tensor:
-        if len(self.template_memory) == 0:
-            raise RuntimeError("template_memory is empty")
-        if len(self.template_memory) == 1:
-            return self.template_memory[0]
-        return torch.stack(self.template_memory, dim=1)
-
-    def set_initial_template(self, template_tensor: torch.Tensor, template_pil: Image.Image) -> None:
-        max_templates = int(self.cfg.data.num_templates)
-        self.template_memory = [template_tensor.clone() for _ in range(max_templates)]
-        self.latest_template_pil = ensure_pil_rgb(template_pil.copy())
-
-    def update_template_memory(self, new_template: torch.Tensor, new_template_pil: Image.Image) -> None:
-        max_templates = int(self.cfg.data.num_templates)
-        self.template_memory.append(new_template)
-        if len(self.template_memory) > max_templates:
-            self.template_memory = self.template_memory[-max_templates:]
-        self.latest_template_pil = ensure_pil_rgb(new_template_pil.copy())
+def template_tensor_to_memory_list(template_tensor: torch.Tensor) -> List[torch.Tensor]:
+    if template_tensor.dim() != 4:
+        raise ValueError(f"template_tensor must be [1,C,H,W], got {list(template_tensor.shape)}")
+    return [template_tensor]
+
+
+def template_memory_to_input(template_memory: List[torch.Tensor]) -> torch.Tensor:
+    if len(template_memory) == 1:
+        return template_memory[0]
+    return torch.stack([x.squeeze(0) for x in template_memory], dim=0).unsqueeze(0)
+
+
+def update_template_memory(
+    template_memory: List[torch.Tensor],
+    new_template: torch.Tensor,
+    max_templates: int,
+    keep_initial_template: bool,
+) -> List[torch.Tensor]:
+    if max_templates <= 1:
+        return [new_template]
+
+    if keep_initial_template and len(template_memory) > 0:
+        initial_template = template_memory[0]
+        dynamic_templates = template_memory[1:] + [new_template]
+        dynamic_templates = dynamic_templates[-(max_templates - 1):]
+        return [initial_template] + dynamic_templates
+
+    updated = template_memory + [new_template]
+    return updated[-max_templates:]
+
+
+def load_checkpoint(model, checkpoint_path: str, device: torch.device) -> Optional[int]:
+    ckpt = torch.load(checkpoint_path, map_location=device)
+    if "model" in ckpt:
+        model.load_state_dict(ckpt["model"], strict=True)
+        return ckpt.get("epoch", None)
+    model.load_state_dict(ckpt, strict=True)
+    return None
 
 
 @torch.no_grad()
@@ -482,10 +188,7 @@ def run_sequence_inference(
     device: torch.device,
     fps: int = 15,
     save_video: bool = True,
-    override: Optional[Dict[str, Any]] = None,
 ):
-    override = override or {}
-
     ensure_dir(save_dir)
     frame_vis_dir = os.path.join(save_dir, "frames")
     ensure_dir(frame_vis_dir)
@@ -499,132 +202,13 @@ def run_sequence_inference(
     if gt_boxes is None or len(gt_boxes) == 0:
         raise RuntimeError("groundtruth.txt is required for initializing first template.")
 
-    eval_tf = build_eval_transforms(cfg)
-
-    ckpt = torch.load(checkpoint_path, map_location=device)
-    if "model" in ckpt:
-        model.load_state_dict(ckpt["model"], strict=True)
-        loaded_epoch = ckpt.get("epoch", None)
-    else:
-        model.load_state_dict(ckpt, strict=True)
-        loaded_epoch = None
-
+    loaded_epoch = load_checkpoint(model, checkpoint_path, device)
     model.eval()
-    tracker = InferenceTracker(model=model, cfg=cfg, device=device)
 
-    # required / common
-    base_search_factor = float(resolve_test_param(
-        override.get("base_search_factor"),
-        getattr(cfg.test, "search_factor", 4.0),
-        cfg,
-        "test.search_factor",
-    ))
-    min_search_factor = float(resolve_test_param(
-        override.get("min_search_factor"),
-        getattr(cfg.test, "min_search_factor", 3.0),
-        cfg,
-        "test.min_search_factor",
-    ))
-    max_search_factor = float(resolve_test_param(
-        override.get("max_search_factor"),
-        getattr(cfg.test, "max_search_factor", 6.0),
-        cfg,
-        "test.max_search_factor",
-    ))
-    score_threshold = float(resolve_test_param(
-        override.get("score_threshold"),
-        getattr(cfg.test, "accept_score_threshold", 0.30),
-        cfg,
-        "test.accept_score_threshold",
-    ))
-    emergency_score_threshold = float(resolve_test_param(
-        override.get("emergency_score_threshold"),
-        getattr(cfg.test, "emergency_score_threshold", 0.10),
-        cfg,
-        "test.emergency_score_threshold",
-    ))
-    template_update_score_threshold = float(resolve_test_param(
-        override.get("template_update_score_threshold"),
-        getattr(cfg.test, "template_update_score_threshold", 0.50),
-        cfg,
-        "test.template_update_score_threshold",
-    ))
+    mean = tuple(cfg.data.mean)
+    std = tuple(cfg.data.std)
 
-    # optional / safe defaults
-    reject_edge_sticky = bool(resolve_test_param(
-        override.get("reject_edge_sticky"),
-        getattr(cfg.test, "reject_edge_sticky", False),
-        cfg,
-        "test.reject_edge_sticky",
-    ))
-    reject_edge_score_threshold = float(resolve_test_param(
-        override.get("reject_edge_score_threshold"),
-        getattr(cfg.test, "reject_edge_score_threshold", 0.15),
-        cfg,
-        "test.reject_edge_score_threshold",
-    ))
-    max_center_shift_ratio = float(resolve_test_param(
-        override.get("max_center_shift_ratio"),
-        getattr(cfg.test, "max_center_shift_ratio", 1.5),
-        cfg,
-        "test.max_center_shift_ratio",
-    ))
-    max_center_shift_pixels = float(resolve_test_param(
-        override.get("max_center_shift_pixels"),
-        getattr(cfg.test, "max_center_shift_pixels", 80.0),
-        cfg,
-        "test.max_center_shift_pixels",
-    ))
-    max_scale_change = float(resolve_test_param(
-        override.get("max_scale_change"),
-        getattr(cfg.test, "max_scale_change", 2.0),
-        cfg,
-        "test.max_scale_change",
-    ))
-    smooth_alpha = float(resolve_test_param(
-        override.get("smooth_alpha"),
-        getattr(cfg.test, "smooth_alpha", 0.60),
-        cfg,
-        "test.smooth_alpha",
-    ))
-    size_clamp_min_scale = float(resolve_test_param(
-        override.get("size_clamp_min_scale"),
-        getattr(cfg.test, "size_clamp_min_scale", 0.60),
-        cfg,
-        "test.size_clamp_min_scale",
-    ))
-    size_clamp_max_scale = float(resolve_test_param(
-        override.get("size_clamp_max_scale"),
-        getattr(cfg.test, "size_clamp_max_scale", 1.80),
-        cfg,
-        "test.size_clamp_max_scale",
-    ))
-    template_update_interval = int(resolve_test_param(
-        override.get("template_update_interval"),
-        getattr(cfg.test, "template_update_interval", 5),
-        cfg,
-        "test.template_update_interval",
-    ))
-    reject_recovery_search_gain = float(resolve_test_param(
-        override.get("reject_recovery_search_gain"),
-        getattr(cfg.test, "reject_recovery_search_gain", 1.25),
-        cfg,
-        "test.reject_recovery_search_gain",
-    ))
-    max_reject_streak_for_reset = int(resolve_test_param(
-        override.get("max_reject_streak_for_reset"),
-        getattr(cfg.test, "max_reject_streak_for_reset", 5),
-        cfg,
-        "test.max_reject_streak_for_reset",
-    ))
-
-    use_confidence_weighted_update = bool(getattr(cfg.test, "use_confidence_weighted_update", True))
-    confidence_low = float(getattr(cfg.test, "confidence_low", 0.20))
-    confidence_high = float(getattr(cfg.test, "confidence_high", 0.60))
-    alpha_low = float(getattr(cfg.test, "alpha_low", 0.15))
-    alpha_high = float(getattr(cfg.test, "alpha_high", 0.85))
-
-    first_img = open_image_rgb(image_paths[0])
+    first_img = ensure_pil_rgb(Image.open(image_paths[0]).convert("RGB"))
     first_w, first_h = first_img.size
     init_box_xywh = sanitize_box_xywh(gt_boxes[0].copy(), first_w, first_h)
 
@@ -636,235 +220,153 @@ def run_sequence_inference(
     )
     template_crop = ensure_pil_rgb(template_crop)
 
-    template_t, _ = eval_tf(template_crop, template_crop)
-    template_t = template_t.unsqueeze(0).to(device)
+    template_t = preprocess_crop_to_model_tensor(
+        template_crop,
+        mean=mean,
+        std=std,
+        device=device,
+    )
+    template_memory = template_tensor_to_memory_list(template_t)
 
-    tracker.set_initial_template(template_t, template_crop)
-    tracker.h_prev_list = None
-    tracker.current_box_xywh = init_box_xywh.copy()
-    tracker.last_good_box_xywh = init_box_xywh.copy()
+    current_box_xywh = init_box_xywh.copy()
+    last_good_box_xywh = init_box_xywh.copy()
+    h_prev_list = None
+    reject_streak = 0
+    accept_streak = 0
 
-    pred_boxes_all: List[np.ndarray] = [tracker.current_box_xywh.copy()]
+    pred_boxes_all: List[np.ndarray] = [current_box_xywh.copy()]
+    frame_scores: List[float] = [1.0]
+    frame_final_confs: List[float] = [1.0]
+    reject_flags: List[int] = [0]
+    reasons: List[str] = ["init_gt"]
     vis_paths: List[str] = []
     debug_records: List[Dict[str, Any]] = []
 
     first_vis_path = os.path.join(frame_vis_dir, "00000001.jpg")
     draw_frame_result(
         image=first_img.copy(),
-        pred_box_xywh=tracker.current_box_xywh,
+        pred_box_xywh=current_box_xywh,
         gt_box_xywh=gt_boxes[0],
         frame_id=1,
-        score=1.0,
-        save_path=first_vis_path,
+        score_raw=1.0,
+        final_conf=1.0,
         update_alpha=1.0,
         reason="init_gt",
+        save_path=first_vis_path,
     )
     vis_paths.append(first_vis_path)
 
+    max_templates = int(cfg.data.num_templates)
+    keep_initial_template = bool(getattr(cfg.train, "keep_initial_template", True))
+    template_update_interval = int(getattr(cfg.test, "template_update_interval", 8))
+    template_update_score_threshold = float(getattr(cfg.test, "template_update_score_threshold", 0.55))
+
     for idx in range(1, len(image_paths)):
-        img = open_image_rgb(image_paths[idx])
+        img = ensure_pil_rgb(Image.open(image_paths[idx]).convert("RGB"))
         img_w, img_h = img.size
 
-        prev_box_xywh = tracker.current_box_xywh.copy()
-        prev_h_prev_list = tracker.h_prev_list
+        template_input_t = template_memory_to_input(template_memory).to(device)
 
-        adaptive_search_factor = base_search_factor
-        if tracker.reject_streak > 0:
-            adaptive_search_factor = min(
-                max_search_factor,
-                base_search_factor * (reject_recovery_search_gain ** min(tracker.reject_streak, 6)),
-            )
-        elif tracker.accept_streak >= 3:
-            adaptive_search_factor = max(min_search_factor, base_search_factor * 0.95)
-
-        search_crop, crop_info = sample_target(
-            img,
-            prev_box_xywh,
-            search_area_factor=adaptive_search_factor,
-            output_size=cfg.model.search_size,
-        )
-        search_crop = ensure_pil_rgb(search_crop)
-
-        if tracker.latest_template_pil is None:
-            raise RuntimeError("latest_template_pil is None")
-
-        _, search_t = eval_tf(tracker.latest_template_pil, search_crop)
-        template_tensor = tracker.make_template_tensor().to(device)
-        search_t = search_t.unsqueeze(0).to(device)
-
-        prev_box_crop_norm_np = box_xywh_to_crop_cxcywh_norm(prev_box_xywh, crop_info)
-        prev_box_crop_norm = torch.from_numpy(prev_box_crop_norm_np).unsqueeze(0).to(
+        step_result = tracking_step(
+            model=model,
+            template_input_t=template_input_t,
+            image=img,
+            current_box_xywh=current_box_xywh,
+            h_prev_list=h_prev_list,
+            cfg=cfg,
             device=device,
-            dtype=torch.float32,
+            reject_streak=reject_streak,
+            accept_streak=accept_streak,
+            last_good_box_xywh=last_good_box_xywh,
         )
 
-        try:
-            outputs = model(
-                template=template_tensor,
-                search=search_t,
-                h_prev_list=tracker.h_prev_list,
-                prev_box=prev_box_crop_norm,
-                return_aux=False,
-            )
-        except TypeError:
-            outputs = model(
-                template=template_tensor,
-                search=search_t,
-                h_prev_list=tracker.h_prev_list,
-                return_aux=False,
-            )
+        current_box_xywh = sanitize_box_xywh(step_result.final_box_xywh.copy(), img_w, img_h)
+        last_good_box_xywh = sanitize_box_xywh(step_result.last_good_box_xywh_next.copy(), img_w, img_h)
+        h_prev_list = step_result.h_prev_list_next
+        reject_streak = step_result.reject_streak_next
+        accept_streak = step_result.accept_streak_next
 
-        pred_box_norm = outputs["pred_boxes"][0]
-        pred_score = outputs["pred_scores"][0].sigmoid().item()
-
-        raw_pred_box_xywh = map_pred_box_to_original(
-            pred_box_norm_cxcywh=pred_box_norm,
-            crop_info=crop_info,
-            crop_size_out=cfg.model.search_size,
-        )
-        raw_pred_box_xywh = sanitize_box_xywh(raw_pred_box_xywh, img_w, img_h)
-
-        motion_scale = compute_motion_and_scale(
-            pred_box_xywh=raw_pred_box_xywh,
-            prev_box_xywh=prev_box_xywh,
-            crop_info=crop_info,
-        )
-        allowed_shift = compute_allowed_shift(
-            prev_box_xywh=prev_box_xywh,
-            crop_info=crop_info,
-            max_center_shift_ratio=max_center_shift_ratio,
-            max_center_shift_pixels=max_center_shift_pixels,
-        )
-        edge_name = edge_sticky(raw_pred_box_xywh, img_w, img_h)
-        scale_change = motion_scale["scale_change"]
-
-        hard_reject = False
-        hard_reason = "soft_accept"
-
-        if pred_score < emergency_score_threshold:
-            hard_reject = True
-            hard_reason = "very_low_score"
-        elif reject_edge_sticky and edge_name != "" and pred_score < reject_edge_score_threshold:
-            hard_reject = True
-            hard_reason = f"edge_sticky_{edge_name}"
-        elif tracker.reject_streak >= max_reject_streak_for_reset and pred_score < score_threshold:
-            hard_reject = True
-            hard_reason = "long_reject_streak"
-
-        if hard_reject:
-            tracker.reject_streak += 1
-            tracker.accept_streak = 0
-            final_box_xywh = prev_box_xywh.copy()
-            tracker.h_prev_list = prev_h_prev_list
-            update_alpha = 0.0
-            reason = hard_reason
-        else:
-            base_alpha = smooth_alpha
-            if use_confidence_weighted_update:
-                base_alpha = confidence_to_alpha(
-                    score=pred_score,
-                    low=confidence_low,
-                    high=confidence_high,
-                    alpha_low=alpha_low,
-                    alpha_high=alpha_high,
-                )
-
-            motion_penalty = soft_motion_penalty(
-                center_shift=motion_scale["center_shift"],
-                allowed_shift=allowed_shift,
-                scale_change=scale_change,
-                max_scale_change=max_scale_change,
-            )
-
-            update_alpha = float(np.clip(base_alpha * motion_penalty, 0.05, 0.95))
-
-            candidate_box_xywh = clamp_box_size_relative(
-                box_xywh=raw_pred_box_xywh,
-                ref_box_xywh=prev_box_xywh,
-                min_scale=size_clamp_min_scale,
-                max_scale=size_clamp_max_scale,
-                img_w=img_w,
-                img_h=img_h,
-            )
-            candidate_box_xywh = sanitize_box_xywh(candidate_box_xywh, img_w, img_h)
-
-            final_box_xywh = blend_boxes_xywh(prev_box_xywh, candidate_box_xywh, update_alpha)
-            final_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
-
-            if pred_score >= score_threshold:
-                tracker.accept_streak += 1
-                tracker.reject_streak = 0
-                tracker.last_good_box_xywh = final_box_xywh.copy()
-                tracker.h_prev_list = outputs.get("h_next_list", tracker.h_prev_list)
-                reason = "accepted"
-            else:
-                tracker.accept_streak = 0
-                tracker.reject_streak += 1
-                tracker.h_prev_list = prev_h_prev_list
-                reason = "low_score_soft_update"
-
-        tracker.current_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
-        pred_boxes_all.append(tracker.current_box_xywh.copy())
+        pred_boxes_all.append(current_box_xywh.copy())
+        frame_scores.append(float(step_result.pred_score))
+        frame_final_confs.append(float(step_result.final_confidence))
+        reject_flags.append(1 if step_result.hard_reject or step_result.suspicious else 0)
+        reasons.append(step_result.reason)
 
         if (
-            pred_score >= template_update_score_threshold
-            and tracker.reject_streak == 0
+            step_result.pred_score >= template_update_score_threshold
+            and reject_streak == 0
+            and (not step_result.suspicious)
             and template_update_interval > 0
             and (idx % template_update_interval) == 0
         ):
             new_template_crop, _ = sample_target(
                 img,
-                tracker.current_box_xywh,
+                last_good_box_xywh,
                 search_area_factor=cfg.data.template_factor,
                 output_size=cfg.model.template_size,
             )
             new_template_crop = ensure_pil_rgb(new_template_crop)
-            new_template_t, _ = eval_tf(new_template_crop, new_template_crop)
-            new_template_t = new_template_t.unsqueeze(0).to(device)
-            tracker.update_template_memory(new_template_t, new_template_crop)
+            new_template_t = preprocess_crop_to_model_tensor(
+                new_template_crop,
+                mean=mean,
+                std=std,
+                device=device,
+            )
+            template_memory = update_template_memory(
+                template_memory=template_memory,
+                new_template=new_template_t,
+                max_templates=max_templates,
+                keep_initial_template=keep_initial_template,
+            )
 
         gt_box = gt_boxes[idx] if idx < len(gt_boxes) else None
         vis_path = os.path.join(frame_vis_dir, f"{idx + 1:08d}.jpg")
         draw_frame_result(
             image=img.copy(),
-            pred_box_xywh=tracker.current_box_xywh,
+            pred_box_xywh=current_box_xywh,
             gt_box_xywh=gt_box,
             frame_id=idx + 1,
-            score=pred_score,
+            score_raw=float(step_result.pred_score),
+            final_conf=float(step_result.final_confidence),
+            update_alpha=float(step_result.update_alpha),
+            reason=step_result.reason,
             save_path=vis_path,
-            update_alpha=update_alpha,
-            reason=reason,
         )
         vis_paths.append(vis_path)
 
-        debug_records.append({
-            "frame_id": idx + 1,
-            "score": float(pred_score),
-            "reason": reason,
-            "update_alpha": float(update_alpha),
-            "raw_pred_box_xywh": raw_pred_box_xywh.tolist(),
-            "final_box_xywh": tracker.current_box_xywh.tolist(),
-            "prev_box_xywh": prev_box_xywh.tolist(),
-            "center_shift": float(motion_scale["center_shift"]),
-            "allowed_shift": float(allowed_shift),
-            "scale_change": float(scale_change),
-            "edge_name": edge_name,
-            "adaptive_search_factor": float(adaptive_search_factor),
-            "reject_streak": int(tracker.reject_streak),
-            "accept_streak": int(tracker.accept_streak),
-            "prev_box_crop_norm": prev_box_crop_norm_np.tolist(),
-            "crop_info": crop_info,
-        })
+        debug_records.append(
+            {
+                "frame_id": idx + 1,
+                "pred_score": float(step_result.pred_score),
+                "final_confidence": float(step_result.final_confidence),
+                "update_alpha": float(step_result.update_alpha),
+                "reason": step_result.reason,
+                "hard_reject": bool(step_result.hard_reject),
+                "suspicious": bool(step_result.suspicious),
+                "in_recovery": bool(step_result.in_recovery),
+                "center_shift": float(step_result.center_shift),
+                "allowed_shift": float(step_result.allowed_shift),
+                "scale_change": float(step_result.scale_change),
+                "edge_name": step_result.edge_name,
+                "motion_penalty": float(step_result.motion_penalty),
+                "consistency_penalty": float(step_result.consistency_penalty),
+                "adaptive_search_factor": float(step_result.adaptive_search_factor),
+                "reject_streak_next": int(step_result.reject_streak_next),
+                "accept_streak_next": int(step_result.accept_streak_next),
+                "raw_pred_box_xywh": step_result.raw_pred_box_xywh.tolist(),
+                "candidate_box_xywh": step_result.candidate_box_xywh.tolist(),
+                "final_box_xywh": step_result.final_box_xywh.tolist(),
+            }
+        )
 
         print(
             f"[Infer] Frame {idx+1:04d}/{len(image_paths):04d} | "
-            f"Score {pred_score:.4f} | "
-            f"Alpha {update_alpha:.3f} | "
-            f"Reason {reason} | "
-            f"Shift {motion_scale['center_shift']:.2f}/{allowed_shift:.2f} | "
-            f"ScaleChange {scale_change:.3f} | "
-            f"SearchFactor {adaptive_search_factor:.2f} | "
-            f"RejectStreak {tracker.reject_streak}"
+            f"ScoreRaw {step_result.pred_score:.4f} | "
+            f"FinalConf {step_result.final_confidence:.4f} | "
+            f"Alpha {step_result.update_alpha:.3f} | "
+            f"Reason {step_result.reason} | "
+            f"RejectStreak {reject_streak} | "
+            f"AcceptStreak {accept_streak}"
         )
 
     result_txt = os.path.join(save_dir, "pred_bboxes.txt")
@@ -878,33 +380,41 @@ def run_sequence_inference(
         "loaded_epoch": loaded_epoch,
         "num_frames": len(image_paths),
         "result_txt": result_txt,
-        "base_search_factor": base_search_factor,
-        "min_search_factor": min_search_factor,
-        "max_search_factor": max_search_factor,
-        "score_threshold": score_threshold,
-        "emergency_score_threshold": emergency_score_threshold,
-        "template_update_score_threshold": template_update_score_threshold,
-        "reject_edge_sticky": reject_edge_sticky,
-        "reject_edge_score_threshold": reject_edge_score_threshold,
-        "max_center_shift_ratio": max_center_shift_ratio,
-        "max_center_shift_pixels": max_center_shift_pixels,
-        "max_scale_change": max_scale_change,
-        "smooth_alpha": smooth_alpha,
-        "size_clamp_min_scale": size_clamp_min_scale,
-        "size_clamp_max_scale": size_clamp_max_scale,
         "template_update_interval": template_update_interval,
-        "reject_recovery_search_gain": reject_recovery_search_gain,
-        "max_reject_streak_for_reset": max_reject_streak_for_reset,
-        "override": override,
+        "template_update_score_threshold": template_update_score_threshold,
+        "use_recovery_head": bool(getattr(cfg.model, "use_recovery_head", False)),
+        "recovery_score_threshold": float(getattr(cfg.test, "recovery_score_threshold", 0.25)),
+        "recovery_use_when_reject_streak": int(getattr(cfg.test, "recovery_use_when_reject_streak", 2)),
     }
 
     if gt_boxes is not None and len(gt_boxes) == len(pred_boxes_all):
         pred_t = torch.tensor(np.stack(pred_boxes_all), dtype=torch.float32)
         gt_t = torch.tensor(gt_boxes, dtype=torch.float32)
-        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))
-        mean_iou = iou.mean().item()
+        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t)).cpu().numpy()
+
+        mean_iou = float(np.mean(iou))
+        last_iou = float(iou[-1])
+
+        num_rejects = int(np.sum(reject_flags))
+        max_reject_streak = 0
+        cur = 0
+        for r in reject_flags:
+            if r == 1:
+                cur += 1
+                max_reject_streak = max(max_reject_streak, cur)
+            else:
+                cur = 0
+
         result["mean_iou"] = mean_iou
+        result["last_iou"] = last_iou
+        result["avg_score"] = float(np.mean(frame_scores))
+        result["avg_final_confidence"] = float(np.mean(frame_final_confs))
+        result["num_rejects"] = num_rejects
+        result["max_reject_streak"] = max_reject_streak
+
         print(f"[Infer] Mean IoU: {mean_iou:.4f}")
+        print(f"[Infer] Last IoU: {last_iou:.4f}")
+        print(f"[Infer] Rejects: {num_rejects} | MaxRejectStreak: {max_reject_streak}")
 
     if save_video:
         video_path = os.path.join(save_dir, "tracking_result.mp4")
@@ -935,24 +445,6 @@ def parse_args():
     parser.add_argument("--output_subdir", type=str, default="infer", help="subdir under experiment dir")
     parser.add_argument("--fps", type=int, default=15, help="saved video fps")
     parser.add_argument("--no_video", action="store_true", help="disable mp4 saving")
-
-    parser.add_argument("--base_search_factor", type=float, default=None)
-    parser.add_argument("--min_search_factor", type=float, default=None)
-    parser.add_argument("--max_search_factor", type=float, default=None)
-    parser.add_argument("--score_threshold", type=float, default=None)
-    parser.add_argument("--emergency_score_threshold", type=float, default=None)
-    parser.add_argument("--template_update_score_threshold", type=float, default=None)
-    parser.add_argument("--reject_edge_sticky", type=int, choices=[0, 1], default=None)
-    parser.add_argument("--reject_edge_score_threshold", type=float, default=None)
-    parser.add_argument("--max_center_shift_ratio", type=float, default=None)
-    parser.add_argument("--max_center_shift_pixels", type=float, default=None)
-    parser.add_argument("--max_scale_change", type=float, default=None)
-    parser.add_argument("--smooth_alpha", type=float, default=None)
-    parser.add_argument("--size_clamp_min_scale", type=float, default=None)
-    parser.add_argument("--size_clamp_max_scale", type=float, default=None)
-    parser.add_argument("--template_update_interval", type=int, default=None)
-    parser.add_argument("--reject_recovery_search_gain", type=float, default=None)
-    parser.add_argument("--max_reject_streak_for_reset", type=int, default=None)
     return parser.parse_args()
 
 
@@ -975,26 +467,6 @@ def main():
         if not os.path.isfile(checkpoint_path):
             checkpoint_path = os.path.join(exp_dir, "checkpoints", "best.pth")
 
-    override = {
-        "base_search_factor": args.base_search_factor,
-        "min_search_factor": args.min_search_factor,
-        "max_search_factor": args.max_search_factor,
-        "score_threshold": args.score_threshold,
-        "emergency_score_threshold": args.emergency_score_threshold,
-        "template_update_score_threshold": args.template_update_score_threshold,
-        "reject_edge_sticky": None if args.reject_edge_sticky is None else bool(args.reject_edge_sticky),
-        "reject_edge_score_threshold": args.reject_edge_score_threshold,
-        "max_center_shift_ratio": args.max_center_shift_ratio,
-        "max_center_shift_pixels": args.max_center_shift_pixels,
-        "max_scale_change": args.max_scale_change,
-        "smooth_alpha": args.smooth_alpha,
-        "size_clamp_min_scale": args.size_clamp_min_scale,
-        "size_clamp_max_scale": args.size_clamp_max_scale,
-        "template_update_interval": args.template_update_interval,
-        "reject_recovery_search_gain": args.reject_recovery_search_gain,
-        "max_reject_streak_for_reset": args.max_reject_streak_for_reset,
-    }
-
     model = build_smtrack_sair_from_config(cfg).to(device)
 
     result = run_sequence_inference(
@@ -1006,7 +478,6 @@ def main():
         device=device,
         fps=args.fps,
         save_video=(not args.no_video),
-        override=override,
     )
 
     print("\nInference completed.")
@@ -1017,4 +488,5 @@ def main():
 if __name__ == "__main__":
     main()
 
+# 실행 예시
 # python tools/infer.py --checkpoint E:/SMTrack_v2/checkpoints/smtrack_sair/checkpoints/best_online.pth --sequence_dir E:/SMTrack_v2/data/GOT10K/train/GOT-10k_Train_000002

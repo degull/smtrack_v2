@@ -135,45 +135,62 @@ def sample_target(
     crop_size = float(np.sqrt(max(w * h, 1.0)) * search_area_factor)
     crop_size = max(crop_size, 2.0)
 
+    SAFE_MAX_SIDE = 8192.0
+    SAFE_MAX_PIXELS = 80_000_000.0
+    max_side_by_pixels = float(np.sqrt(SAFE_MAX_PIXELS))
+    safe_crop_side = min(SAFE_MAX_SIDE, max_side_by_pixels)
+    crop_size = min(crop_size, safe_crop_side)
+
     x1 = cx - crop_size / 2.0
     y1 = cy - crop_size / 2.0
     x2 = cx + crop_size / 2.0
     y2 = cy + crop_size / 2.0
 
-    left_pad = int(max(0.0, -x1))
-    top_pad = int(max(0.0, -y1))
-    right_pad = int(max(0.0, x2 - img_w))
-    bottom_pad = int(max(0.0, y2 - img_h))
+    x1i = int(math.floor(x1))
+    y1i = int(math.floor(y1))
+    x2i = int(math.ceil(x2))
+    y2i = int(math.ceil(y2))
 
-    if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
-        img_np = np.asarray(image, dtype=np.uint8)
-        avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
+    crop_w = max(x2i - x1i, 2)
+    crop_h = max(y2i - y1i, 2)
 
-        padded = np.zeros(
-            (img_h + top_pad + bottom_pad, img_w + left_pad + right_pad, 3),
-            dtype=np.uint8,
-        )
-        padded[:] = avg_chans
-        padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
-        image_pad = Image.fromarray(padded, mode="RGB")
-    else:
-        image_pad = image
+    img_np = np.asarray(image, dtype=np.uint8)
+    if img_np.ndim == 2:
+        img_np = np.stack([img_np, img_np, img_np], axis=-1)
+    elif img_np.ndim == 3 and img_np.shape[2] == 4:
+        img_np = img_np[:, :, :3]
+    elif img_np.ndim == 3 and img_np.shape[2] == 1:
+        img_np = np.repeat(img_np, 3, axis=2)
 
-    x1_pad = x1 + left_pad
-    y1_pad = y1 + top_pad
-    x2_pad = x2 + left_pad
-    y2_pad = y2 + top_pad
+    avg_chans = np.mean(img_np, axis=(0, 1)).astype(np.uint8)
 
-    crop = image_pad.crop(
-        (
-            int(round(x1_pad)),
-            int(round(y1_pad)),
-            int(round(x2_pad)),
-            int(round(y2_pad)),
-        )
-    )
-    crop = ensure_pil_rgb(crop)
+    crop_canvas = np.zeros((crop_h, crop_w, 3), dtype=np.uint8)
+    crop_canvas[:] = avg_chans
+
+    src_x1 = max(0, x1i)
+    src_y1 = max(0, y1i)
+    src_x2 = min(img_w, x2i)
+    src_y2 = min(img_h, y2i)
+
+    if src_x2 > src_x1 and src_y2 > src_y1:
+        dst_x1 = src_x1 - x1i
+        dst_y1 = src_y1 - y1i
+
+        patch = img_np[src_y1:src_y2, src_x1:src_x2]
+        ph, pw = patch.shape[:2]
+
+        dst_x2 = dst_x1 + pw
+        dst_y2 = dst_y1 + ph
+
+        crop_canvas[dst_y1:dst_y2, dst_x1:dst_x2] = patch
+
+    crop = Image.fromarray(crop_canvas, mode="RGB")
     crop = crop.resize((output_size, output_size), Image.BILINEAR)
+
+    left_pad = max(0.0, -x1)
+    top_pad = max(0.0, -y1)
+    right_pad = max(0.0, x2 - img_w)
+    bottom_pad = max(0.0, y2 - img_h)
 
     crop_info = {
         "crop_x1": float(x1),
@@ -277,7 +294,6 @@ class TrackingPolicyParams:
     recovery_streak_decay: int
     recovery_anchor_mix_alpha: float
 
-    # Recovery Head policy
     recovery_score_threshold: float
     recovery_use_when_reject_streak: int
 
@@ -289,25 +305,24 @@ class CandidateEval:
     search_tensor: torch.Tensor
     anchor_box_xywh: np.ndarray
 
-    # box head candidate
     raw_pred_box_xywh: np.ndarray
     candidate_box_xywh: np.ndarray
     pred_score: float
     final_confidence: float
 
-    # recovery head candidate
     raw_recovery_box_xywh: np.ndarray
     recovery_box_xywh: np.ndarray
     recovery_score: float
     recovery_final_confidence: float
 
-    # selected candidate
     selected_source: str
     selected_box_xywh: np.ndarray
     selected_score: float
     selected_final_confidence: float
 
     consistency_penalty: float
+    quality_penalty: float
+    score_conf_gap: float
     center_shift: float
     allowed_shift: float
     scale_change: float
@@ -568,6 +583,61 @@ def stabilize_recovery_candidate(
     return sanitize_box_xywh(out, img_w, img_h)
 
 
+def compute_quality_penalty(
+    *,
+    pred_score: float,
+    motion_penalty: float,
+    center_shift: float,
+    allowed_shift: float,
+    scale_change: float,
+    max_scale_change: float,
+    edge_name: str,
+) -> Tuple[float, float]:
+    """
+    Stronger penalty for 'high score but low geometric consistency'.
+    Returns:
+        quality_penalty, score_conf_gap_like
+    """
+    penalty = 1.0
+
+    shift_ratio = center_shift / max(allowed_shift, 1e-6)
+    scale_ratio = scale_change / max(max_scale_change, 1e-6)
+
+    if shift_ratio > 1.00:
+        penalty *= 0.10
+    elif shift_ratio > 0.85:
+        penalty *= 0.35
+    elif shift_ratio > 0.70:
+        penalty *= 0.60
+
+    if scale_ratio > 1.00:
+        penalty *= 0.10
+    elif scale_ratio > 0.90:
+        penalty *= 0.35
+    elif scale_ratio > 0.80:
+        penalty *= 0.65
+
+    if edge_name != "":
+        penalty *= 0.50
+
+    if motion_penalty < 0.25:
+        penalty *= 0.20
+    elif motion_penalty < 0.40:
+        penalty *= 0.45
+    elif motion_penalty < 0.60:
+        penalty *= 0.70
+
+    # if score is high but geometry is poor, suppress more
+    inconsistency = pred_score * (1.0 - motion_penalty)
+    if inconsistency > 0.35:
+        penalty *= 0.35
+    elif inconsistency > 0.25:
+        penalty *= 0.60
+
+    penalty = float(np.clip(penalty, 0.02, 1.0))
+    return penalty, float(inconsistency)
+
+
 def _build_selected_candidate(
     *,
     box_head_box_xywh: np.ndarray,
@@ -639,9 +709,6 @@ def run_single_candidate(
             return_aux=False,
         )
 
-    # --------------------------------------------------
-    # box head candidate
-    # --------------------------------------------------
     pred_box_norm = outputs["pred_boxes"][0]
     pred_score = outputs["pred_scores"][0].sigmoid().item()
 
@@ -678,7 +745,19 @@ def run_single_candidate(
     )
     edge_penalty = 0.80 if edge_name != "" else 1.0
     consistency_penalty = float(np.clip(motion_penalty * edge_penalty, 0.08, 1.0))
-    final_confidence = float(pred_score * consistency_penalty)
+
+    quality_penalty, score_conf_gap_like = compute_quality_penalty(
+        pred_score=pred_score,
+        motion_penalty=motion_penalty,
+        center_shift=motion_scale["center_shift"],
+        allowed_shift=effective_allowed_shift,
+        scale_change=scale_change,
+        max_scale_change=effective_max_scale,
+        edge_name=edge_name,
+    )
+
+    final_confidence = float(pred_score * consistency_penalty * quality_penalty)
+    score_conf_gap = float(max(pred_score - final_confidence, 0.0))
 
     candidate_box_xywh = clamp_box_size_relative(
         box_xywh=raw_pred_box_xywh,
@@ -690,9 +769,6 @@ def run_single_candidate(
     )
     candidate_box_xywh = sanitize_box_xywh(candidate_box_xywh, img_w, img_h)
 
-    # --------------------------------------------------
-    # recovery head candidate
-    # --------------------------------------------------
     if "recovery_boxes" in outputs and "recovery_scores" in outputs:
         recovery_box_norm = outputs["recovery_boxes"][0]
         recovery_score = outputs["recovery_scores"][0].sigmoid().item()
@@ -730,18 +806,27 @@ def run_single_candidate(
         recovery_consistency_penalty = float(
             np.clip(recovery_motion_penalty * recovery_edge_penalty, 0.08, 1.0)
         )
-        recovery_final_confidence = float(recovery_score * recovery_consistency_penalty)
+
+        recovery_quality_penalty, _ = compute_quality_penalty(
+            pred_score=recovery_score,
+            motion_penalty=recovery_motion_penalty,
+            center_shift=recovery_motion_scale["center_shift"],
+            allowed_shift=effective_allowed_shift,
+            scale_change=recovery_motion_scale["scale_change"],
+            max_scale_change=effective_max_scale,
+            edge_name=recovery_edge_name,
+        )
+        recovery_final_confidence = float(recovery_score * recovery_consistency_penalty * recovery_quality_penalty)
     else:
         raw_recovery_box_xywh = raw_pred_box_xywh.copy()
         recovery_box_xywh = candidate_box_xywh.copy()
         recovery_score = pred_score
         recovery_final_confidence = final_confidence
 
-    # recovery 모드에선 recovery head를 더 적극 사용
     use_recovery = False
-    if in_recovery and recovery_score >= params.recovery_score_threshold:
+    if in_recovery and recovery_final_confidence >= params.recovery_score_threshold:
         use_recovery = True
-    elif (not in_recovery) and recovery_final_confidence >= final_confidence * 1.05:
+    elif (not in_recovery) and recovery_final_confidence >= final_confidence * 1.10:
         use_recovery = True
 
     selected_source, selected_box_xywh, selected_score, selected_final_confidence = _build_selected_candidate(
@@ -769,11 +854,14 @@ def run_single_candidate(
         )
         selected_box_xywh = sanitize_box_xywh(selected_box_xywh, img_w, img_h)
 
-    # 후보 순위 점수는 선택된 candidate 기준
     ranking_score = selected_final_confidence
     if motion_scale["center_shift"] > effective_allowed_shift:
-        ranking_score *= 0.75
+        ranking_score *= 0.60
     if scale_change > effective_max_scale:
+        ranking_score *= 0.60
+    if score_conf_gap > 0.18:
+        ranking_score *= 0.50
+    elif score_conf_gap > 0.10:
         ranking_score *= 0.75
 
     return CandidateEval(
@@ -798,6 +886,8 @@ def run_single_candidate(
         selected_final_confidence=float(selected_final_confidence),
 
         consistency_penalty=float(consistency_penalty),
+        quality_penalty=float(quality_penalty),
+        score_conf_gap=float(score_conf_gap_like if selected_source == "box_head" else max(recovery_score - recovery_final_confidence, 0.0)),
         center_shift=float(motion_scale["center_shift"]),
         allowed_shift=float(effective_allowed_shift),
         scale_change=float(scale_change),
@@ -829,6 +919,38 @@ def build_recovery_candidates(
     ]
 
 
+def _is_hard_bad_candidate(
+    *,
+    selected_score: float,
+    selected_final_confidence: float,
+    score_conf_gap: float,
+    center_shift: float,
+    allowed_shift: float,
+    scale_change: float,
+    max_scale_change: float,
+    motion_penalty: float,
+    edge_name: str,
+    params: TrackingPolicyParams,
+) -> Tuple[bool, str]:
+    if selected_score < params.emergency_score_threshold:
+        return True, "very_low_score"
+
+    # high score but obviously inconsistent
+    if selected_score > 0.50 and score_conf_gap > 0.18 and motion_penalty < 0.60:
+        return True, "high_score_low_quality"
+
+    if center_shift > allowed_shift * 0.95 and selected_score > 0.45:
+        return True, "high_score_excessive_motion"
+
+    if scale_change > max_scale_change * 0.95 and selected_score > 0.45:
+        return True, "high_score_excessive_scale"
+
+    if edge_name != "" and selected_score > 0.45 and selected_final_confidence < 0.35:
+        return True, f"edge_inconsistent_{edge_name}"
+
+    return False, "ok"
+
+
 # =========================================================
 # Main tracking step
 # =========================================================
@@ -854,11 +976,9 @@ def tracking_step(
     else:
         last_good_box_xywh = sanitize_box_xywh(last_good_box_xywh.copy(), img_w, img_h)
 
-    in_recovery = reject_streak >= params.recovery_use_when_reject_streak
+    # recovery 더 빨리 켬
+    in_recovery = reject_streak >= max(1, params.recovery_use_when_reject_streak)
 
-    # --------------------------------------------------
-    # multi-candidate recovery
-    # --------------------------------------------------
     if in_recovery:
         candidate_specs = build_recovery_candidates(
             prev_box_xywh=prev_box_xywh,
@@ -894,14 +1014,22 @@ def tracking_step(
         else:
             best_candidate_box = best.selected_box_xywh.copy()
 
-        hard_reject = False
+        hard_reject, hard_reason = _is_hard_bad_candidate(
+            selected_score=best.selected_score,
+            selected_final_confidence=best.selected_final_confidence,
+            score_conf_gap=best.score_conf_gap,
+            center_shift=best.center_shift,
+            allowed_shift=best.allowed_shift,
+            scale_change=best.scale_change,
+            max_scale_change=best.max_scale_change_used,
+            motion_penalty=best.motion_penalty,
+            edge_name=best.edge_name,
+            params=params,
+        )
         suspicious = False
         reason = f"recovery_multi_candidate:{best.selected_source}"
 
-        if best.selected_score < params.emergency_score_threshold:
-            hard_reject = True
-            reason = f"recovery_low_score:{best.selected_source}"
-        elif best.selected_final_confidence >= params.recovery_force_accept_conf:
+        if not hard_reject and best.selected_final_confidence >= params.recovery_force_accept_conf:
             update_alpha = params.recovery_force_alpha if reject_streak >= 4 else params.recovery_alpha
             final_box_xywh = blend_boxes_xywh(best.anchor_box_xywh, best_candidate_box, update_alpha)
             final_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
@@ -910,7 +1038,11 @@ def tracking_step(
             accept_streak_next = 0
             h_prev_list_next = h_prev_list
             suspicious = best.selected_final_confidence < params.score_threshold
-            reason = f"recovery_force_accept:{best.selected_source}" if reject_streak >= 4 else f"recovery_reacquire:{best.selected_source}"
+            reason = (
+                f"recovery_force_accept:{best.selected_source}"
+                if reject_streak >= 4
+                else f"recovery_reacquire:{best.selected_source}"
+            )
 
             last_good_box_xywh_next = (
                 final_box_xywh.copy()
@@ -950,8 +1082,8 @@ def tracking_step(
                 adaptive_search_factor=best.adaptive_search_factor,
             )
 
-        if hard_reject or best.selected_final_confidence >= params.recovery_accept_conf * 0.70:
-            update_alpha = min(params.recovery_alpha, 0.30)
+        if (not hard_reject) and best.selected_final_confidence >= params.recovery_accept_conf * 0.70:
+            update_alpha = min(params.recovery_alpha, 0.28)
             final_box_xywh = blend_boxes_xywh(best.anchor_box_xywh, best_candidate_box, update_alpha)
             final_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
             reject_streak_next = max(reject_streak - 1, 0)
@@ -965,10 +1097,10 @@ def tracking_step(
             accept_streak_next = 0
             h_prev_list_next = h_prev_list
             update_alpha = 0.0
-            reason = f"recovery_hold:{best.selected_source}"
+            reason = f"recovery_reject:{hard_reason}:{best.selected_source}"
 
         if reject_streak_next >= params.recovery_soft_reset_streak:
-            final_box_xywh = blend_boxes_xywh(last_good_box_xywh, best_candidate_box, 0.60)
+            final_box_xywh = blend_boxes_xywh(last_good_box_xywh, best_candidate_box, 0.45)
             final_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
             reject_streak_next = max(reject_streak_next - params.recovery_streak_decay, 0)
             reason = f"recovery_soft_reset:{best.selected_source}"
@@ -1006,9 +1138,6 @@ def tracking_step(
             adaptive_search_factor=best.adaptive_search_factor,
         )
 
-    # --------------------------------------------------
-    # normal single-candidate mode
-    # --------------------------------------------------
     normal = run_single_candidate(
         model=model,
         template_input_t=template_input_t,
@@ -1022,22 +1151,37 @@ def tracking_step(
         in_recovery=False,
     )
 
-    hard_reject = False
+    hard_reject, hard_reason = _is_hard_bad_candidate(
+        selected_score=normal.selected_score,
+        selected_final_confidence=normal.selected_final_confidence,
+        score_conf_gap=normal.score_conf_gap,
+        center_shift=normal.center_shift,
+        allowed_shift=normal.allowed_shift,
+        scale_change=normal.scale_change,
+        max_scale_change=normal.max_scale_change_used,
+        motion_penalty=normal.motion_penalty,
+        edge_name=normal.edge_name,
+        params=params,
+    )
+
     suspicious = False
     reason = f"accepted:{normal.selected_source}"
 
-    if normal.selected_score < params.emergency_score_threshold:
-        hard_reject = True
-        reason = f"very_low_score:{normal.selected_source}"
-    elif normal.center_shift > normal.allowed_shift * params.hard_reject_motion_ratio:
-        hard_reject = True
-        reason = f"excessive_motion:{normal.selected_source}"
-    elif normal.scale_change > normal.max_scale_change_used * params.hard_reject_scale_ratio:
-        hard_reject = True
-        reason = f"excessive_scale:{normal.selected_source}"
-    elif params.reject_edge_sticky and normal.edge_name != "" and normal.selected_score < params.reject_edge_score_threshold:
-        hard_reject = True
-        reason = f"edge_sticky_{normal.edge_name}:{normal.selected_source}"
+    if not hard_reject and normal.selected_final_confidence < params.score_threshold:
+        suspicious = True
+        reason = f"low_final_conf:{normal.selected_source}"
+
+    if not hard_reject and normal.center_shift > normal.allowed_shift * 0.80:
+        suspicious = True
+        reason = f"suspicious_motion:{normal.selected_source}"
+
+    if not hard_reject and normal.scale_change > normal.max_scale_change_used * 0.85:
+        suspicious = True
+        reason = f"suspicious_scale:{normal.selected_source}"
+
+    if not hard_reject and normal.score_conf_gap > 0.12:
+        suspicious = True
+        reason = f"score_quality_gap:{normal.selected_source}"
 
     if hard_reject:
         final_box_xywh = last_good_box_xywh.copy()
@@ -1046,14 +1190,8 @@ def tracking_step(
         accept_streak_next = 0
         h_prev_list_next = h_prev_list
         last_good_box_xywh_next = last_good_box_xywh.copy()
+        reason = f"hard_reject:{hard_reason}:{normal.selected_source}"
     else:
-        if normal.selected_final_confidence < params.score_threshold:
-            suspicious = True
-        if normal.center_shift > normal.allowed_shift * params.suspicious_motion_ratio:
-            suspicious = True
-        if normal.scale_change > normal.max_scale_change_used * params.suspicious_scale_ratio:
-            suspicious = True
-
         if params.use_confidence_weighted_update:
             base_alpha = confidence_to_alpha(
                 score=normal.selected_final_confidence,
@@ -1066,9 +1204,9 @@ def tracking_step(
             base_alpha = params.smooth_alpha
 
         if suspicious:
-            base_alpha = min(base_alpha, 0.24)
+            base_alpha = min(base_alpha, 0.18)
 
-        update_alpha = float(np.clip(base_alpha * normal.consistency_penalty, 0.05, 0.85))
+        update_alpha = float(np.clip(base_alpha * normal.consistency_penalty * normal.quality_penalty, 0.03, 0.70))
         final_box_xywh = blend_boxes_xywh(prev_box_xywh, normal.selected_box_xywh, update_alpha)
         final_box_xywh = sanitize_box_xywh(final_box_xywh, img_w, img_h)
 
@@ -1076,8 +1214,8 @@ def tracking_step(
             reject_streak_next = reject_streak + 1
             accept_streak_next = 0
             h_prev_list_next = h_prev_list
-            reason = f"suspicious_soft_update:{normal.selected_source}"
             last_good_box_xywh_next = last_good_box_xywh.copy()
+            reason = f"suspicious_soft_update:{reason}"
         else:
             reject_streak_next = 0
             accept_streak_next = accept_streak + 1

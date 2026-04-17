@@ -1767,29 +1767,72 @@ def build_quality_targets_advanced(
         valid = valid_mask.float().view(-1)
 
         raw_iou_image = compute_iou_xywh_np(raw_pred_box_xywh, gt_box_xywh)
+
         penalty = 1.0
 
-        if raw_iou_image < 0.20:
+        # --------------------------------------------------
+        # 1) image-space IoU penalty (가장 강하게)
+        # --------------------------------------------------
+        if raw_iou_image < 0.10:
             penalty *= 0.00
+        elif raw_iou_image < 0.20:
+            penalty *= 0.05
+        elif raw_iou_image < 0.30:
+            penalty *= 0.15
         elif raw_iou_image < 0.40:
-            penalty *= 0.25
+            penalty *= 0.30
         elif raw_iou_image < 0.55:
-            penalty *= 0.50
+            penalty *= 0.55
+        elif raw_iou_image < 0.70:
+            penalty *= 0.80
 
-        if center_shift > allowed_shift:
-            penalty *= 0.10
-        elif center_shift > allowed_shift * 0.8:
-            penalty *= 0.50
+        # --------------------------------------------------
+        # 2) center shift penalty
+        # --------------------------------------------------
+        shift_ratio = center_shift / max(allowed_shift, 1e-6)
+        if shift_ratio > 1.00:
+            penalty *= 0.05
+        elif shift_ratio > 0.90:
+            penalty *= 0.15
+        elif shift_ratio > 0.80:
+            penalty *= 0.35
+        elif shift_ratio > 0.65:
+            penalty *= 0.65
 
-        if scale_change > max_scale_change:
-            penalty *= 0.10
-        elif scale_change > max_scale_change * 0.9:
-            penalty *= 0.50
+        # --------------------------------------------------
+        # 3) scale change penalty
+        # --------------------------------------------------
+        scale_ratio = scale_change / max(max_scale_change, 1e-6)
+        if scale_ratio > 1.00:
+            penalty *= 0.05
+        elif scale_ratio > 0.90:
+            penalty *= 0.15
+        elif scale_ratio > 0.80:
+            penalty *= 0.35
+        elif scale_ratio > 0.65:
+            penalty *= 0.70
 
+        # --------------------------------------------------
+        # 4) edge sticky penalty
+        # --------------------------------------------------
         if edge_name != "":
-            penalty *= 0.50
+            penalty *= 0.35
+
+        # --------------------------------------------------
+        # 5) very bad geometry 추가 억제
+        # --------------------------------------------------
+        if raw_iou_image < 0.20 and shift_ratio > 0.90:
+            penalty *= 0.10
+
+        if raw_iou_image < 0.20 and scale_ratio > 0.90:
+            penalty *= 0.10
+
+        # numerical safety
+        penalty = float(np.clip(penalty, 0.0, 1.0))
 
         quality = (iou_crop * valid * penalty).unsqueeze(-1)
+        quality = quality.clamp(0.0, 1.0)
+
         return quality, float(raw_iou_image), float(penalty)
 
 
@@ -1802,22 +1845,46 @@ def build_recovery_quality_targets(
     suspicious_like: bool,
 ) -> torch.Tensor:
     """
-    Recovery head는 일반 score보다 reject/suspicious 상황에서 더 적극적으로
-    GT 쪽으로 끌어당기도록 target quality를 조금 더 높게 준다.
+    Recovery head target quality
+
+    목표:
+    - recovery 상황에서는 main head보다 조금 더 적극적으로 GT 쪽으로 끌어당김
+    - 하지만 IoU가 낮은 recovery candidate에 높은 score를 주지는 않음
     """
     with torch.no_grad():
         iou_recovery = compute_batch_iou(recovery_boxes.detach(), target_boxes.detach())
         valid = valid_mask.float().view(-1)
+
         target = (iou_recovery * valid).unsqueeze(-1)
 
-        if reject_like:
-            target = torch.maximum(target, base_target_scores * 1.25)
-        elif suspicious_like:
-            target = torch.maximum(target, base_target_scores * 1.10)
-        else:
-            target = torch.maximum(target, base_target_scores)
+        # --------------------------------------------------
+        # 기본적으로는 recovery IoU 기반
+        # --------------------------------------------------
 
-        return target.clamp(0.0, 1.0)
+        # reject/suspicious 상황에서는 recovery head를 더 적극적으로 쓰도록
+        # base target보다 조금 높게 보정하되, 과도하게 높이지 않음
+        if reject_like:
+            boosted = torch.maximum(target, base_target_scores * 1.15)
+        elif suspicious_like:
+            boosted = torch.maximum(target, base_target_scores * 1.08)
+        else:
+            boosted = torch.maximum(target, base_target_scores)
+
+        # --------------------------------------------------
+        # 하지만 recovery IoU가 너무 낮으면 강하게 제한
+        # --------------------------------------------------
+        low_mask_1 = (iou_recovery < 0.10).unsqueeze(-1)
+        low_mask_2 = ((iou_recovery >= 0.10) & (iou_recovery < 0.20)).unsqueeze(-1)
+        low_mask_3 = ((iou_recovery >= 0.20) & (iou_recovery < 0.35)).unsqueeze(-1)
+
+        boosted = torch.where(low_mask_1, boosted * 0.05, boosted)
+        boosted = torch.where(low_mask_2, boosted * 0.20, boosted)
+        boosted = torch.where(low_mask_3, boosted * 0.50, boosted)
+
+        # valid mask 적용
+        boosted = boosted * valid.unsqueeze(-1)
+
+        return boosted.clamp(0.0, 1.0)
 
 
 def compute_temporal_smoothness_loss(
