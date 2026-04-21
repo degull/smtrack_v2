@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -30,26 +30,17 @@ class TrackingLoss(nn.Module):
         target_scores : [B, 1] or [B], optional
 
     Recovery branch inputs (optional):
-        recovery_boxes   : [B, 4]
-        recovery_scores  : [B, 1]
-        recovery_targets : usually same GT target_boxes / target_scores
+        recovery_boxes         : [B, 4]
+        recovery_scores        : [B, 1]
+        recovery_target_boxes  : [B, 4]
+        recovery_target_scores : [B, 1] or [B]
 
-    Main loss terms:
-        - cls
-        - score
-        - l1 / smooth_l1
-        - giou
-
-    Recovery loss terms:
-        - recovery cls
-        - recovery score
-        - recovery l1 / smooth_l1
-        - recovery giou
+    Backbone supervision inputs (optional):
+        backbone_scores        : [B, 1] logits
+        backbone_target_scores : [B, 1] or [B]
 
     Final:
-        total =
-            main losses
-            + recovery weights * recovery losses
+        total = main losses + recovery losses + backbone supervision losses
     """
 
     def __init__(
@@ -64,6 +55,11 @@ class TrackingLoss(nn.Module):
         recovery_l1_loss_weight: float = 5.0,
         recovery_giou_loss_weight: float = 2.0,
 
+        # backbone supervision
+        backbone_cls_loss_weight: float = 0.5,
+        backbone_score_loss_weight: float = 0.5,
+        use_backbone_score_reg_loss: bool = True,
+
         cls_pos_weight: Optional[float] = None,
         reduction: str = "mean",
         use_score_reg_loss: bool = True,
@@ -71,6 +67,12 @@ class TrackingLoss(nn.Module):
         box_loss_type: str = "l1",   # l1 | smooth_l1
         smooth_l1_beta: float = 0.05,
         clamp_boxes_to_unit: bool = True,
+
+        clamp_target_scores_min: float = 0.0,
+        clamp_recovery_target_scores_min: float = 0.0,
+        clamp_backbone_target_scores_min: float = 0.0,
+
+        min_box_size: float = 1e-4,
     ) -> None:
         super().__init__()
 
@@ -78,6 +80,16 @@ class TrackingLoss(nn.Module):
             raise ValueError(f"Unsupported reduction: {reduction}")
         if box_loss_type not in ("l1", "smooth_l1"):
             raise ValueError(f"Unsupported box_loss_type: {box_loss_type}")
+        if clamp_target_scores_min < 0.0 or clamp_target_scores_min > 1.0:
+            raise ValueError(f"clamp_target_scores_min must be in [0,1], got {clamp_target_scores_min}")
+        if clamp_recovery_target_scores_min < 0.0 or clamp_recovery_target_scores_min > 1.0:
+            raise ValueError(
+                f"clamp_recovery_target_scores_min must be in [0,1], got {clamp_recovery_target_scores_min}"
+            )
+        if clamp_backbone_target_scores_min < 0.0 or clamp_backbone_target_scores_min > 1.0:
+            raise ValueError(
+                f"clamp_backbone_target_scores_min must be in [0,1], got {clamp_backbone_target_scores_min}"
+            )
 
         self.cls_loss_weight = float(cls_loss_weight)
         self.score_loss_weight = float(score_loss_weight)
@@ -89,12 +101,21 @@ class TrackingLoss(nn.Module):
         self.recovery_l1_loss_weight = float(recovery_l1_loss_weight)
         self.recovery_giou_loss_weight = float(recovery_giou_loss_weight)
 
+        self.backbone_cls_loss_weight = float(backbone_cls_loss_weight)
+        self.backbone_score_loss_weight = float(backbone_score_loss_weight)
+        self.use_backbone_score_reg_loss = bool(use_backbone_score_reg_loss)
+
         self.reduction = reduction
         self.use_score_reg_loss = bool(use_score_reg_loss)
         self.use_recovery_score_reg_loss = bool(use_recovery_score_reg_loss)
         self.box_loss_type = str(box_loss_type)
         self.smooth_l1_beta = float(smooth_l1_beta)
         self.clamp_boxes_to_unit = bool(clamp_boxes_to_unit)
+
+        self.clamp_target_scores_min = float(clamp_target_scores_min)
+        self.clamp_recovery_target_scores_min = float(clamp_recovery_target_scores_min)
+        self.clamp_backbone_target_scores_min = float(clamp_backbone_target_scores_min)
+        self.min_box_size = float(min_box_size)
 
         if cls_pos_weight is not None:
             pos_weight = torch.tensor([float(cls_pos_weight)], dtype=torch.float32)
@@ -112,14 +133,15 @@ class TrackingLoss(nn.Module):
         self,
         pred_scores: torch.Tensor,
         target_scores: Optional[torch.Tensor] = None,
+        min_floor: float = 0.0,
     ) -> torch.Tensor:
-        """
-        Return target_scores with shape [B,1].
-        """
         B = pred_scores.shape[0]
 
         if target_scores is None:
-            return torch.ones((B, 1), dtype=pred_scores.dtype, device=pred_scores.device)
+            out = torch.ones((B, 1), dtype=pred_scores.dtype, device=pred_scores.device)
+            if min_floor > 0.0:
+                out = out.clamp(min=min_floor, max=1.0)
+            return out
 
         if not isinstance(target_scores, torch.Tensor):
             raise TypeError(f"target_scores must be torch.Tensor or None, got {type(target_scores)}")
@@ -132,20 +154,30 @@ class TrackingLoss(nn.Module):
                 f"target_scores shape mismatch: expected {list(pred_scores.shape)}, got {list(target_scores.shape)}"
             )
 
-        return target_scores.to(dtype=pred_scores.dtype, device=pred_scores.device).clamp(0.0, 1.0)
+        out = target_scores.to(dtype=pred_scores.dtype, device=pred_scores.device).clamp(0.0, 1.0)
+        if min_floor > 0.0:
+            out = out.clamp(min=min_floor, max=1.0)
+        return out
+
+    def _sanitize_boxes(self, boxes: torch.Tensor) -> torch.Tensor:
+        if self.clamp_boxes_to_unit:
+            boxes = boxes.clamp(0.0, 1.0)
+
+        cx, cy, w, h = boxes.unbind(dim=-1)
+        w = w.clamp(min=self.min_box_size)
+        h = h.clamp(min=self.min_box_size)
+        return torch.stack([cx, cy, w, h], dim=-1)
 
     def _prepare_boxes(
         self,
         pred_boxes: torch.Tensor,
         target_boxes: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         pred_boxes = pred_boxes.to(dtype=target_boxes.dtype, device=target_boxes.device)
         target_boxes = target_boxes.to(dtype=pred_boxes.dtype, device=pred_boxes.device)
 
-        if self.clamp_boxes_to_unit:
-            pred_boxes = pred_boxes.clamp(0.0, 1.0)
-            target_boxes = target_boxes.clamp(0.0, 1.0)
-
+        pred_boxes = self._sanitize_boxes(pred_boxes)
+        target_boxes = self._sanitize_boxes(target_boxes)
         return pred_boxes, target_boxes
 
     def _compute_cls_loss(
@@ -186,7 +218,7 @@ class TrackingLoss(nn.Module):
         pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
         target_xyxy = box_cxcywh_to_xyxy(target_boxes)
 
-        giou = matched_generalized_box_iou(pred_xyxy, target_xyxy)  # [B]
+        giou = matched_generalized_box_iou(pred_xyxy, target_xyxy)
         giou_loss = 1.0 - giou
 
         if self.reduction == "mean":
@@ -255,8 +287,9 @@ class TrackingLoss(nn.Module):
         l1_w: float,
         giou_w: float,
         prefix: str,
-    ) -> tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        target_scores = self._prepare_target_scores(pred_scores, target_scores)
+        target_score_floor: float,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        target_scores = self._prepare_target_scores(pred_scores, target_scores, min_floor=target_score_floor)
         pred_boxes, target_boxes = self._prepare_boxes(pred_boxes, target_boxes)
 
         cls_loss = self._compute_cls_loss(pred_scores, target_scores)
@@ -293,6 +326,48 @@ class TrackingLoss(nn.Module):
 
         return total, aux
 
+    def _compute_backbone_supervision(
+        self,
+        backbone_scores: torch.Tensor,
+        backbone_target_scores: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        if not isinstance(backbone_scores, torch.Tensor):
+            raise TypeError(f"backbone_scores must be torch.Tensor, got {type(backbone_scores)}")
+        if backbone_scores.dim() != 2 or backbone_scores.shape[-1] != 1:
+            raise ValueError(f"backbone_scores must be [B,1], got {list(backbone_scores.shape)}")
+        if not torch.isfinite(backbone_scores).all():
+            raise ValueError("backbone_scores contains non-finite values")
+
+        backbone_target_scores = self._prepare_target_scores(
+            backbone_scores,
+            backbone_target_scores,
+            min_floor=self.clamp_backbone_target_scores_min,
+        )
+
+        backbone_cls_loss = self._compute_cls_loss(backbone_scores, backbone_target_scores)
+
+        if self.use_backbone_score_reg_loss:
+            backbone_score_loss = self._compute_score_reg_loss(backbone_scores, backbone_target_scores)
+        else:
+            backbone_score_loss = backbone_scores.new_zeros(())
+
+        backbone_total = (
+            self.backbone_cls_loss_weight * backbone_cls_loss
+            + self.backbone_score_loss_weight * backbone_score_loss
+        )
+
+        with torch.no_grad():
+            backbone_quality = backbone_scores.sigmoid()
+            aux = {
+                "backbone_loss_total": backbone_total.detach(),
+                "backbone_loss_cls": backbone_cls_loss.detach(),
+                "backbone_loss_score": backbone_score_loss.detach(),
+                "backbone_pred_quality_mean": backbone_quality.mean().detach(),
+                "backbone_target_score_mean": backbone_target_scores.mean().detach(),
+            }
+
+        return backbone_total, aux
+
     # -----------------------------------------------------
     # forward
     # -----------------------------------------------------
@@ -308,24 +383,12 @@ class TrackingLoss(nn.Module):
         recovery_target_boxes: Optional[torch.Tensor] = None,
         recovery_target_scores: Optional[torch.Tensor] = None,
 
+        # backbone supervision
+        backbone_scores: Optional[torch.Tensor] = None,
+        backbone_target_scores: Optional[torch.Tensor] = None,
+
         return_aux: bool = False,
     ):
-        """
-        Args:
-            pred_boxes            : [B, 4]
-            pred_scores           : [B, 1] logits
-            target_boxes          : [B, 4]
-            target_scores         : [B, 1] or [B], optional
-
-            recovery_boxes        : [B, 4], optional
-            recovery_scores       : [B, 1], optional
-            recovery_target_boxes : [B, 4], optional (default=target_boxes)
-            recovery_target_scores: [B, 1] or [B], optional (default=target_scores)
-
-        Returns:
-            total_loss
-            aux dict (optional)
-        """
         self._validate_main_inputs(pred_boxes, pred_scores, target_boxes)
 
         main_total, main_aux = self._compute_single_branch_loss(
@@ -339,6 +402,7 @@ class TrackingLoss(nn.Module):
             l1_w=self.l1_loss_weight,
             giou_w=self.giou_loss_weight,
             prefix="",
+            target_score_floor=self.clamp_target_scores_min,
         )
 
         total_loss = main_total
@@ -381,6 +445,10 @@ class TrackingLoss(nn.Module):
                 raise ValueError("recovery_boxes contains non-finite values")
             if not torch.isfinite(recovery_scores).all():
                 raise ValueError("recovery_scores contains non-finite values")
+            if not torch.isfinite(recovery_target_boxes).all():
+                raise ValueError("recovery_target_boxes contains non-finite values")
+            if recovery_target_scores is not None and not torch.isfinite(recovery_target_scores).all():
+                raise ValueError("recovery_target_scores contains non-finite values")
 
             recovery_total, recovery_aux = self._compute_single_branch_loss(
                 pred_boxes=recovery_boxes,
@@ -393,6 +461,7 @@ class TrackingLoss(nn.Module):
                 l1_w=self.recovery_l1_loss_weight,
                 giou_w=self.recovery_giou_loss_weight,
                 prefix="recovery_",
+                target_score_floor=self.clamp_recovery_target_scores_min,
             )
 
             total_loss = total_loss + recovery_total
@@ -410,6 +479,34 @@ class TrackingLoss(nn.Module):
                         "recovery_pred_quality_mean": zero,
                         "recovery_target_score_mean": zero,
                         "recovery_box_iou_mean": zero,
+                    }
+                )
+
+        # -------------------------------------------------
+        # Backbone supervision loss
+        # -------------------------------------------------
+        has_backbone_supervision = backbone_scores is not None
+
+        if has_backbone_supervision:
+            if backbone_target_scores is None:
+                backbone_target_scores = target_scores
+
+            backbone_total, backbone_aux = self._compute_backbone_supervision(
+                backbone_scores=backbone_scores,
+                backbone_target_scores=backbone_target_scores,
+            )
+            total_loss = total_loss + backbone_total
+            aux.update(backbone_aux)
+        else:
+            if return_aux:
+                zero = total_loss.detach() * 0.0
+                aux.update(
+                    {
+                        "backbone_loss_total": zero,
+                        "backbone_loss_cls": zero,
+                        "backbone_loss_score": zero,
+                        "backbone_pred_quality_mean": zero,
+                        "backbone_target_score_mean": zero,
                     }
                 )
 
@@ -432,6 +529,10 @@ def build_tracking_loss_from_config(cfg) -> TrackingLoss:
         recovery_l1_loss_weight=float(getattr(cfg.train, "recovery_l1_loss_weight", 5.0)),
         recovery_giou_loss_weight=float(getattr(cfg.train, "recovery_giou_loss_weight", 2.0)),
 
+        backbone_cls_loss_weight=float(getattr(cfg.train, "backbone_cls_loss_weight", 0.5)),
+        backbone_score_loss_weight=float(getattr(cfg.train, "backbone_score_loss_weight", 0.5)),
+        use_backbone_score_reg_loss=bool(getattr(cfg.train, "use_backbone_score_reg_loss", True)),
+
         cls_pos_weight=None,
         reduction="mean",
         use_score_reg_loss=bool(getattr(cfg.train, "use_score_reg_loss", True)),
@@ -439,17 +540,15 @@ def build_tracking_loss_from_config(cfg) -> TrackingLoss:
         box_loss_type=str(getattr(cfg.train, "box_loss_type", "l1")),
         smooth_l1_beta=float(getattr(cfg.train, "smooth_l1_beta", 0.05)),
         clamp_boxes_to_unit=bool(getattr(cfg.train, "clamp_boxes_to_unit", True)),
+
+        clamp_target_scores_min=float(getattr(cfg.train, "clamp_target_scores_min", 0.25)),
+        clamp_recovery_target_scores_min=float(getattr(cfg.train, "clamp_recovery_target_scores_min", 0.25)),
+        clamp_backbone_target_scores_min=float(getattr(cfg.train, "clamp_backbone_target_scores_min", 0.25)),
+        min_box_size=float(getattr(cfg.train, "min_box_size_norm", 1e-4)),
     )
 
 
 if __name__ == "__main__":
-    import os
-    import sys
-
-    ROOT = os.path.dirname(os.path.dirname(__file__))
-    if ROOT not in sys.path:
-        sys.path.insert(0, ROOT)
-
     from configs.default import get_config
 
     cfg = get_config()
@@ -463,6 +562,8 @@ if __name__ == "__main__":
     recovery_boxes = torch.rand(B, 4)
     recovery_scores = torch.randn(B, 1)
 
+    backbone_scores = torch.randn(B, 1)
+
     target_boxes = torch.rand(B, 4)
     target_scores = torch.rand(B, 1)
 
@@ -475,6 +576,8 @@ if __name__ == "__main__":
         recovery_scores=recovery_scores,
         recovery_target_boxes=target_boxes,
         recovery_target_scores=target_scores,
+        backbone_scores=backbone_scores,
+        backbone_target_scores=target_scores,
         return_aux=True,
     )
 
@@ -483,6 +586,7 @@ if __name__ == "__main__":
     print("pred_scores                 :", pred_scores.shape)
     print("recovery_boxes              :", recovery_boxes.shape)
     print("recovery_scores             :", recovery_scores.shape)
+    print("backbone_scores             :", backbone_scores.shape)
     print("target_boxes                :", target_boxes.shape)
     print("target_scores               :", target_scores.shape)
     print("total_loss                  :", float(total_loss.item()))
@@ -494,5 +598,7 @@ if __name__ == "__main__":
     print("recovery_loss_score         :", float(aux["recovery_loss_score"].item()))
     print("recovery_loss_l1            :", float(aux["recovery_loss_l1"].item()))
     print("recovery_loss_giou          :", float(aux["recovery_loss_giou"].item()))
+    print("backbone_loss_cls           :", float(aux["backbone_loss_cls"].item()))
+    print("backbone_loss_score         :", float(aux["backbone_loss_score"].item()))
     print("box_iou_mean                :", float(aux["box_iou_mean"].item()))
     print("recovery_box_iou_mean       :", float(aux["recovery_box_iou_mean"].item()))

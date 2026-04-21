@@ -1,45 +1,43 @@
+# tools/eval_tracking_metrics.py
+
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sys
 from typing import Any, Dict, List, Optional
 
+import numpy as np
+import torch
+from PIL import Image, ImageDraw
+
 ROOT = os.path.dirname(os.path.dirname(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import numpy as np
-import torch
-from PIL import Image
-
 from configs.default import get_config
+from datasets.tracking_dataset import ensure_pil_rgb, sample_target, clip_box_xywh
 from models.smtrack_sair import build_smtrack_sair_from_config
 from tools.tracking_step import (
-    ensure_pil_rgb,
     preprocess_crop_to_model_tensor,
-    sample_target,
     tracking_step,
     get_tracking_policy_params,
+    xywh_to_xyxy_np,
+    compute_iou_xywh,
+    save_step_debug_json,
 )
-from utils.bbox_ops import box_xywh_to_xyxy, matched_box_iou
-from utils.misc import ensure_dir, get_device
+from utils.misc import ensure_dir
+
 
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 
 
 def list_sequence_dirs(split_dir: str) -> List[str]:
-    return sorted(
-        [
-            d for d in os.listdir(split_dir)
-            if os.path.isdir(os.path.join(split_dir, d))
-        ]
-    )
+    return sorted([d for d in os.listdir(split_dir) if os.path.isdir(os.path.join(split_dir, d))])
 
 
 def list_image_files(seq_dir: str) -> List[str]:
-    files: List[str] = []
+    files = []
     for name in sorted(os.listdir(seq_dir)):
         if name.lower().endswith(IMG_EXTS):
             files.append(os.path.join(seq_dir, name))
@@ -49,7 +47,6 @@ def list_image_files(seq_dir: str) -> List[str]:
 def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
     if not os.path.isfile(gt_path):
         return None
-
     boxes = []
     with open(gt_path, "r", encoding="utf-8") as f:
         for line in f:
@@ -62,49 +59,80 @@ def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
                 continue
             x, y, w, h = map(float, parts[:4])
             boxes.append([x, y, w, h])
-
     if len(boxes) == 0:
         return None
-    return np.asarray(boxes, dtype=np.float32)
+    return np.array(boxes, dtype=np.float32)
 
 
-def compute_iou_xywh(box1: np.ndarray, box2: np.ndarray) -> float:
-    b1 = torch.tensor(box1, dtype=torch.float32).unsqueeze(0)
-    b2 = torch.tensor(box2, dtype=torch.float32).unsqueeze(0)
-    iou = matched_box_iou(box_xywh_to_xyxy(b1), box_xywh_to_xyxy(b2))[0].item()
-    return float(iou)
+def draw_frame_result(
+    image: Image.Image,
+    pred_box_xywh: np.ndarray,
+    gt_box_xywh: Optional[np.ndarray],
+    frame_id: int,
+    score_raw: float,
+    final_conf: float,
+    save_path: str,
+    update_alpha: float,
+    reason: str,
+) -> None:
+    image = ensure_pil_rgb(image)
+    draw = ImageDraw.Draw(image)
+
+    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
+    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
+
+    if gt_box_xywh is not None:
+        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
+        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
+        iou = compute_iou_xywh(pred_box_xywh, gt_box_xywh)
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | "
+            f"FinalConf={final_conf:.3f} | IoU={iou:.3f} | "
+            f"alpha={update_alpha:.3f} | {reason}"
+        )
+    else:
+        text = (
+            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | "
+            f"FinalConf={final_conf:.3f} | alpha={update_alpha:.3f} | {reason}"
+        )
+
+    draw.text((5, 5), text, fill=(255, 255, 0))
+    image.save(save_path)
 
 
-def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, device: torch.device) -> Optional[int]:
-    ckpt = torch.load(checkpoint_path, map_location=device)
-    if isinstance(ckpt, dict) and "model" in ckpt:
-        model.load_state_dict(ckpt["model"], strict=True)
-        return ckpt.get("epoch", None)
-    model.load_state_dict(ckpt, strict=True)
-    return None
-
-
-class OnlineTracker:
-    def __init__(self, model: torch.nn.Module, cfg, device: torch.device) -> None:
-        self.model = model
-        self.cfg = cfg
+class Tracker:
+    def __init__(self, cfg, ckpt: str, device: torch.device):
         self.device = device
+        self.cfg = cfg
+        self.model = build_smtrack_sair_from_config(cfg).to(device)
+        self.model.eval()
+
+        ckpt_data = torch.load(ckpt, map_location="cpu")
+        if isinstance(ckpt_data, dict) and "model" in ckpt_data:
+            state_dict = ckpt_data["model"]
+        else:
+            state_dict = ckpt_data
+        self.model.load_state_dict(state_dict, strict=False)
 
         self.mean = tuple(cfg.data.mean)
         self.std = tuple(cfg.data.std)
+        self.num_templates = int(cfg.data.num_templates)
         self.params = get_tracking_policy_params(cfg)
 
-        self.max_templates = int(cfg.data.num_templates)
         self.template_memory: List[torch.Tensor] = []
         self.current_box_xywh: Optional[np.ndarray] = None
+        self.last_good_box_xywh: Optional[np.ndarray] = None
         self.h_prev_list = None
         self.reject_streak = 0
         self.accept_streak = 0
 
-    def initialize(self, image: Image.Image, init_box_xywh: np.ndarray) -> None:
-        image = ensure_pil_rgb(image)
-        template_crop, _ = sample_target(
-            image,
+    def initialize(self, img: Image.Image, box_xywh: np.ndarray) -> Dict[str, Any]:
+        img = ensure_pil_rgb(img)
+        img_w, img_h = img.size
+        init_box_xywh = clip_box_xywh(box_xywh.copy(), img_w, img_h)
+
+        template_crop, _, crop_info = sample_target(
+            img,
             init_box_xywh,
             search_area_factor=self.cfg.data.template_factor,
             output_size=self.cfg.model.template_size,
@@ -116,50 +144,62 @@ class OnlineTracker:
             device=self.device,
         )
 
-        self.template_memory = [template_t.clone() for _ in range(self.max_templates)]
-        self.current_box_xywh = init_box_xywh.astype(np.float32).copy()
+        self.template_memory = [template_t.clone() for _ in range(self.num_templates)]
+        self.current_box_xywh = init_box_xywh.copy()
+        self.last_good_box_xywh = init_box_xywh.copy()
         self.h_prev_list = None
         self.reject_streak = 0
         self.accept_streak = 0
 
-    @torch.no_grad()
-    def track(self, image: Image.Image) -> Dict[str, Any]:
-        if self.current_box_xywh is None:
-            raise RuntimeError("Tracker is not initialized.")
+        return {
+            "init_box_xywh": init_box_xywh.tolist(),
+            "template_crop_info": crop_info,
+            "template_tensor_shape": list(template_t.shape),
+            "template_memory_len": len(self.template_memory),
+        }
 
-        image = ensure_pil_rgb(image)
-
+    def make_template_tensor(self) -> torch.Tensor:
+        if len(self.template_memory) == 0:
+            raise RuntimeError("template_memory is empty")
         if len(self.template_memory) == 1:
-            template_input_t = self.template_memory[0]
-        else:
-            template_input_t = torch.stack([x.squeeze(0) for x in self.template_memory], dim=0).unsqueeze(0)
+            return self.template_memory[0]
+        return torch.stack([x.squeeze(0) for x in self.template_memory], dim=0).unsqueeze(0)
+
+    @torch.no_grad()
+    def track(self, img: Image.Image) -> Any:
+        if self.current_box_xywh is None:
+            raise RuntimeError("Tracker is not initialized")
 
         step_result = tracking_step(
             model=self.model,
-            template_input_t=template_input_t.to(self.device),
-            image=image,
+            template_input_t=self.make_template_tensor().to(self.device),
+            image=img,
             current_box_xywh=self.current_box_xywh,
             h_prev_list=self.h_prev_list,
             cfg=self.cfg,
             device=self.device,
             reject_streak=self.reject_streak,
             accept_streak=self.accept_streak,
+            last_good_box_xywh=self.last_good_box_xywh,
         )
 
         self.current_box_xywh = step_result.final_box_xywh.copy()
+        if not step_result.hard_reject and not step_result.suspicious:
+            self.last_good_box_xywh = self.current_box_xywh.copy()
+
         self.h_prev_list = step_result.h_prev_list_next
         self.reject_streak = step_result.reject_streak_next
         self.accept_streak = step_result.accept_streak_next
 
+        # template update
         if (
-            step_result.pred_score >= float(self.params.template_update_score_threshold)
+            step_result.pred_score >= self.params.template_update_score_threshold
             and self.reject_streak == 0
-            and int(self.params.template_update_interval) > 0
-            and (self.accept_streak % int(self.params.template_update_interval) == 0)
+            and self.params.template_update_interval > 0
         ):
-            new_template_crop, _ = sample_target(
-                image,
-                self.current_box_xywh,
+            new_template_crop, _, _ = sample_target(
+                img,
+                self.last_good_box_xywh,
                 search_area_factor=self.cfg.data.template_factor,
                 output_size=self.cfg.model.template_size,
             )
@@ -170,198 +210,134 @@ class OnlineTracker:
                 device=self.device,
             )
             self.template_memory.append(new_template_t)
-            if len(self.template_memory) > self.max_templates:
-                self.template_memory = self.template_memory[-self.max_templates:]
+            if len(self.template_memory) > self.num_templates:
+                self.template_memory = self.template_memory[-self.num_templates:]
 
-        return {
-            "pred_box_xywh": self.current_box_xywh.copy(),
-            "pred_score": float(step_result.pred_score),
-            "final_confidence": float(step_result.final_confidence),
-            "hard_reject": bool(step_result.hard_reject),
-            "reason": step_result.reason,
-            "update_alpha": float(step_result.update_alpha),
-        }
+        return step_result
 
 
-@torch.no_grad()
-def evaluate(
-    cfg,
-    checkpoint_path: str,
-    split: str = "val",
-    max_sequences: Optional[int] = None,
-    output_subdir: str = "eval_tracking_metrics",
-) -> Dict[str, Any]:
-    device = get_device()
-    model = build_smtrack_sair_from_config(cfg).to(device)
-    loaded_epoch = load_checkpoint(model, checkpoint_path, device)
-    model.eval()
+def evaluate(cfg, ckpt: str) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tracker = Tracker(cfg, ckpt, device)
 
-    split_name = cfg.data.val_split if split == "val" else cfg.data.test_split
-    split_dir = os.path.join(cfg.data.data_root, split_name)
-    if not os.path.isdir(split_dir):
-        raise FileNotFoundError(f"Split dir not found: {split_dir}")
-
+    split_dir = os.path.join(cfg.data.data_root, cfg.data.val_split)
     seqs = list_sequence_dirs(split_dir)
-    if max_sequences is not None:
-        seqs = seqs[:max_sequences]
 
-    exp_dir = os.path.join(cfg.train.output_dir, cfg.train.exp_name)
-    save_root = os.path.join(exp_dir, output_subdir, split_name)
+    save_root = os.path.join(cfg.test.save_dir, "eval_val")
     result_dir = os.path.join(save_root, "results")
+    vis_dir = os.path.join(save_root, "vis")
+    debug_dir = os.path.join(save_root, "debug")
     ensure_dir(save_root)
     ensure_dir(result_dir)
+    ensure_dir(vis_dir)
+    ensure_dir(debug_dir)
 
-    print(f"[Device] {device}")
-    print(f"[Checkpoint] {checkpoint_path}")
-    print(f"[Loaded Epoch] {loaded_epoch}")
-    print(f"[Split Dir] {split_dir}")
-    print(f"[Sequences] {len(seqs)}")
+    ao_all = []
+    sr05_all = []
+    sr075_all = []
 
-    all_ious: List[float] = []
-    seq_summaries: List[Dict[str, Any]] = []
+    for seq_name in seqs:
+        seq_dir = os.path.join(split_dir, seq_name)
+        image_paths = list_image_files(seq_dir)
+        gt_boxes = load_gt_boxes(os.path.join(seq_dir, "groundtruth.txt"))
 
-    for seq_idx, seq in enumerate(seqs, start=1):
-        seq_dir = os.path.join(split_dir, seq)
-        img_paths = list_image_files(seq_dir)
-        gt_path = os.path.join(seq_dir, "groundtruth.txt")
-        gt_boxes = load_gt_boxes(gt_path)
-
-        if len(img_paths) == 0 or gt_boxes is None or len(gt_boxes) == 0:
-            print(f"[Skip] {seq} | missing images or groundtruth")
+        if len(image_paths) == 0 or gt_boxes is None or len(gt_boxes) == 0:
             continue
 
-        num_frames = min(len(img_paths), len(gt_boxes))
-        if num_frames < 2:
-            print(f"[Skip] {seq} | too few frames")
-            continue
+        first_img = ensure_pil_rgb(Image.open(image_paths[0]).convert("RGB"))
+        init_debug = tracker.initialize(first_img, gt_boxes[0])
 
-        img_paths = img_paths[:num_frames]
-        gt_boxes = gt_boxes[:num_frames]
+        seq_vis_dir = os.path.join(vis_dir, seq_name)
+        seq_debug_dir = os.path.join(debug_dir, seq_name)
+        ensure_dir(seq_vis_dir)
+        ensure_dir(seq_debug_dir)
 
-        tracker = OnlineTracker(model=model, cfg=cfg, device=device)
-        first_img = ensure_pil_rgb(Image.open(img_paths[0]).convert("RGB"))
-        tracker.initialize(first_img, gt_boxes[0])
+        with open(os.path.join(seq_debug_dir, "00000001_init.json"), "w", encoding="utf-8") as f:
+            json.dump(init_debug, f, indent=2)
 
-        seq_ious: List[float] = []
-        seq_scores: List[float] = []
-        seq_final_confs: List[float] = []
-        reject_count = 0
-        reasons: List[str] = ["init_gt"]
+        pred_boxes = [tracker.current_box_xywh.copy()]
+        frame_scores = [1.0]
+        frame_final_confs = [1.0]
+        reasons = ["init_gt"]
 
-        pred_boxes_for_save = [gt_boxes[0].copy()]
+        draw_frame_result(
+            image=first_img.copy(),
+            pred_box_xywh=tracker.current_box_xywh,
+            gt_box_xywh=gt_boxes[0],
+            frame_id=1,
+            score_raw=1.0,
+            final_conf=1.0,
+            save_path=os.path.join(seq_vis_dir, "00000001.jpg"),
+            update_alpha=1.0,
+            reason="init_gt",
+        )
 
-        for f in range(1, num_frames):
-            img = ensure_pil_rgb(Image.open(img_paths[f]).convert("RGB"))
-            result = tracker.track(img)
+        for idx in range(1, len(image_paths)):
+            img = ensure_pil_rgb(Image.open(image_paths[idx]).convert("RGB"))
+            step_result = tracker.track(img)
 
-            pred_box = result["pred_box_xywh"]
-            iou_val = compute_iou_xywh(pred_box, gt_boxes[f])
+            pred_boxes.append(tracker.current_box_xywh.copy())
+            frame_scores.append(float(step_result.pred_score))
+            frame_final_confs.append(float(step_result.final_confidence))
+            reasons.append(step_result.reason)
 
-            pred_boxes_for_save.append(pred_box.copy())
-            seq_ious.append(iou_val)
-            all_ious.append(iou_val)
-            seq_scores.append(result["pred_score"])
-            seq_final_confs.append(result["final_confidence"])
-            reject_count += int(result["hard_reject"])
-            reasons.append(result["reason"])
+            draw_frame_result(
+                image=img.copy(),
+                pred_box_xywh=tracker.current_box_xywh,
+                gt_box_xywh=gt_boxes[idx] if idx < len(gt_boxes) else None,
+                frame_id=idx + 1,
+                score_raw=float(step_result.pred_score),
+                final_conf=float(step_result.final_confidence),
+                save_path=os.path.join(seq_vis_dir, f"{idx+1:08d}.jpg"),
+                update_alpha=float(step_result.update_alpha),
+                reason=step_result.reason,
+            )
+            save_step_debug_json(step_result, os.path.join(seq_debug_dir, f"{idx+1:08d}.json"))
 
-        AO = float(np.mean(seq_ious)) if len(seq_ious) > 0 else 0.0
-        SR05 = float(np.mean(np.array(seq_ious) >= 0.5)) if len(seq_ious) > 0 else 0.0
-        SR075 = float(np.mean(np.array(seq_ious) >= 0.75)) if len(seq_ious) > 0 else 0.0
-        avg_score = float(np.mean(seq_scores)) if len(seq_scores) > 0 else 0.0
-        avg_final_conf = float(np.mean(seq_final_confs)) if len(seq_final_confs) > 0 else 0.0
+        n = min(len(pred_boxes), len(gt_boxes))
+        ious = [compute_iou_xywh(pred_boxes[i], gt_boxes[i]) for i in range(n)]
 
-        seq_summary = {
-            "sequence": seq,
-            "AO": AO,
-            "SR05": SR05,
-            "SR075": SR075,
-            "Frames": int(num_frames),
-            "avg_score": avg_score,
-            "avg_final_confidence": avg_final_conf,
-            "reject_count": int(reject_count),
-            "final_reason": reasons[-1],
+        ao = float(np.mean(ious)) if len(ious) > 0 else 0.0
+        sr05 = float(np.mean(np.array(ious) >= 0.5)) if len(ious) > 0 else 0.0
+        sr075 = float(np.mean(np.array(ious) >= 0.75)) if len(ious) > 0 else 0.0
+
+        ao_all.append(ao)
+        sr05_all.append(sr05)
+        sr075_all.append(sr075)
+
+        payload = {
+            "sequence_name": seq_name,
+            "num_frames": n,
+            "ao": ao,
+            "sr0.5": sr05,
+            "sr0.75": sr075,
+            "avg_score": float(np.mean(frame_scores)),
+            "avg_final_confidence": float(np.mean(frame_final_confs)),
+            "final_reason": reasons[-1] if len(reasons) > 0 else "",
         }
-        seq_summaries.append(seq_summary)
 
-        np.savetxt(
-            os.path.join(result_dir, f"{seq}.txt"),
-            np.stack(pred_boxes_for_save),
-            fmt="%.4f",
-            delimiter=",",
-        )
+        with open(os.path.join(result_dir, f"{seq_name}.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
 
-        with open(os.path.join(result_dir, f"{seq}.json"), "w", encoding="utf-8") as f:
-            json.dump(seq_summary, f, indent=2)
-
-        print(
-            f"[{seq_idx:04d}/{len(seqs):04d}] {seq} | "
-            f"AO={AO:.4f} | SR0.5={SR05:.4f} | SR0.75={SR075:.4f} | "
-            f"Score={avg_score:.4f} | FinalConf={avg_final_conf:.4f} | Rejects={reject_count}"
-        )
-
-    final_ao = float(np.mean(all_ious)) if len(all_ious) > 0 else 0.0
-    final_sr05 = float(np.mean(np.array(all_ious) >= 0.5)) if len(all_ious) > 0 else 0.0
-    final_sr075 = float(np.mean(np.array(all_ious) >= 0.75)) if len(all_ious) > 0 else 0.0
+        print(f"[{seq_name}] AO={ao:.4f} | SR0.5={sr05:.4f} | SR0.75={sr075:.4f} | Frames={n}")
 
     summary = {
-        "checkpoint": checkpoint_path,
-        "loaded_epoch": loaded_epoch,
-        "split": split_name,
-        "AO": final_ao,
-        "SR0.5": final_sr05,
-        "SR0.75": final_sr075,
-        "num_sequences": len(seq_summaries),
+        "num_sequences": len(ao_all),
+        "AO": float(np.mean(ao_all)) if len(ao_all) > 0 else 0.0,
+        "SR0.5": float(np.mean(sr05_all)) if len(sr05_all) > 0 else 0.0,
+        "SR0.75": float(np.mean(sr075_all)) if len(sr075_all) > 0 else 0.0,
     }
-
-    print("=" * 80)
-    print("FINAL")
-    for k, v in summary.items():
-        print(f"{k}: {v}")
 
     with open(os.path.join(save_root, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
-    return summary
-
-
-def parse_args():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", type=str, default="", help="checkpoint path")
-    parser.add_argument("--split", type=str, default="val", choices=["val", "test"])
-    parser.add_argument("--max_sequences", type=int, default=None)
-    parser.add_argument("--output_subdir", type=str, default="eval_tracking_metrics")
-    return parser.parse_args()
-
-
-def main():
-    args = parse_args()
-    cfg = get_config()
-
-    exp_dir = os.path.join(cfg.train.output_dir, cfg.train.exp_name)
-    checkpoint_path = args.checkpoint.strip()
-    if checkpoint_path == "":
-        checkpoint_path = os.path.join(exp_dir, "checkpoints", "best_online.pth")
-        if not os.path.isfile(checkpoint_path):
-            checkpoint_path = os.path.join(exp_dir, "checkpoints", "best.pth")
-
-    evaluate(
-        cfg=cfg,
-        checkpoint_path=checkpoint_path,
-        split=args.split,
-        max_sequences=args.max_sequences,
-        output_subdir=args.output_subdir,
-    )
+    print("\n" + "=" * 80)
+    print("[Evaluation Summary]")
+    print(json.dumps(summary, indent=2))
+    print("=" * 80)
 
 
 if __name__ == "__main__":
-    main()
-
-# python tools/eval_tracking_metrics.py --checkpoint E:/SMTrack_v2/checkpoints/smtrack_sair/checkpoints/best_online.pth --split val
-
-"""
-AO: 0.3027394860379915
-SR0.5: 0.2554856676429635
-SR0.75: 0.07519085802083833
-num_sequences: 180
-"""
+    cfg = get_config()
+    ckpt = os.path.join(cfg.train.output_dir, cfg.train.exp_name, "checkpoints", "best.pth")
+    evaluate(cfg, ckpt)

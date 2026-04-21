@@ -1,6 +1,10 @@
 {
-  "AO": 0.016347018599679523,
-  "SR05": 0.010101010101010102,
-  "SR075": 0.0,
-  "Frames": 100
+  "sequence_name": "GOT-10k_Val_000022",
+  "num_frames": 100,
+  "ao": 0.028218070493312552,
+  "sr0.5": 0.02,
+  "sr0.75": 0.01,
+  "avg_score": 0.14855397991836072,
+  "avg_final_confidence": 0.07408837080001832,
+  "final_reason": "long_reject_streak"
 }

@@ -1,6 +1,10 @@
 {
-  "AO": 0.0,
-  "SR05": 0.0,
-  "SR075": 0.0,
-  "Frames": 100
+  "sequence_name": "GOT-10k_Val_000042",
+  "num_frames": 100,
+  "ao": 0.4086241912492551,
+  "sr0.5": 0.55,
+  "sr0.75": 0.09,
+  "avg_score": 0.20669895976781846,
+  "avg_final_confidence": 0.20669895976781846,
+  "final_reason": "accept"
 }

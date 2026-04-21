@@ -27,8 +27,9 @@ class ModelConfig:
     # Recovery Head
     # --------------------------------------------------
     use_recovery_head: bool = True
-    recovery_head_dim: int = 256
-    recovery_head_layers: int = 3
+    recovery_head_hidden_dim: int = 256
+    recovery_head_num_layers: int = 2
+    recovery_head_act: str = "gelu"
     recovery_head_dropout: float = 0.0
 
     tgsn_topk: int = 8
@@ -40,6 +41,15 @@ class ModelConfig:
 
     air_hidden_dim: int = 128
     air_dropout: float = 0.0
+    air_prior_floor: float = 0.10
+    air_prior_ceiling: float = 0.90
+    air_prior_smoothing: float = 0.85
+    air_enhance_gain: float = 0.10
+    air_suppress_gain: float = 0.04
+    air_recovery_gain: float = 1.00
+    air_balance_gain: float = 0.60
+    air_keep_x_ratio: float = 0.20
+    air_ffn_gain: float = 0.02
 
     bbox_head_dim: int = 256
     bbox_head_layers: int = 3
@@ -62,6 +72,57 @@ class ModelConfig:
     act_layer: str = "gelu"
     use_abs_pos_emb: bool = False
     use_cls_token: bool = False
+
+    # --------------------------------------------------
+    # Backbone stability / target preservation
+    # --------------------------------------------------
+    backbone_target_prior_scale: float = 1.0
+    backbone_target_prior_power: float = 1.10
+    backbone_target_floor: float = 0.15
+    backbone_background_floor: float = 0.10
+    backbone_prior_fusion_alpha: float = 0.45
+    backbone_prior_min: float = 0.10
+    backbone_prior_max: float = 0.90
+    backbone_prior_smoothing: float = 0.80
+
+    backbone_tgsn_anchor_alpha: float = 0.65
+    backbone_tgsn_anchor_threshold: float = 0.50
+    backbone_tgsn_anchor_min_strength: float = 0.20
+
+    backbone_state_gate_scale: float = 1.0
+    backbone_residual_gate_scale: float = 1.0
+
+    # target preservation / update strength
+    backbone_target_gain: float = 0.04
+    backbone_background_suppress_gain: float = 0.01
+    backbone_prototype_align_gain: float = 0.03
+    backbone_prototype_align_residual: bool = True
+
+    backbone_min_token_keep_ratio: float = 0.97
+    backbone_state_residual_keep_ratio: float = 0.97
+
+    backbone_state_update_gain: float = 0.02
+    backbone_ffn_update_gain: float = 0.01
+
+    backbone_state_apply_threshold: float = 0.60
+    backbone_target_enhance_threshold: float = 0.50
+
+    # output correction
+    backbone_use_output_target_correction: bool = True
+    backbone_output_target_gain: float = 0.20
+    backbone_output_background_suppress_gain: float = 0.05
+    backbone_output_anchor_gain: float = 0.20
+    backbone_output_proto_align_gain: float = 0.03
+
+    # structural preservation switches
+    backbone_use_target_residual_anchor: bool = True
+    backbone_target_residual_anchor_gain: float = 0.40
+
+    backbone_use_prior_gated_state_update: bool = True
+    backbone_prior_gated_state_min_scale: float = 0.25
+
+    backbone_use_target_masked_ffn: bool = True
+    backbone_target_masked_ffn_gain: float = 0.08
 
 
 @dataclass
@@ -89,29 +150,48 @@ class TrainConfig:
     temporal_loss_type: str = "weighted"
     temporal_loss_weights: Tuple[float, ...] = (0.10, 0.15, 0.20, 0.25, 0.30)
 
+    # --------------------------------------------------
+    # Template update training
+    # --------------------------------------------------
     use_template_update_training: bool = True
     train_template_update_interval: int = 5
+    train_template_update_score_threshold: float = 0.25
+    train_template_update_min_accept_streak: int = 2
+    template_update_warmup_epoch: int = 3
+
     teacher_force_template: bool = True
     teacher_force_prob: float = 0.2
     keep_initial_template: bool = True
 
-    # 100 epoch 기준
     use_teacher_force_schedule: bool = True
-    teacher_force_prob_start: float = 0.30
+    teacher_force_prob_start: float = 0.25
     teacher_force_prob_mid: float = 0.10
-    teacher_force_prob_end: float = 0.00
-    teacher_force_mid_epoch: int = 20
-    teacher_force_end_epoch: int = 35
+    teacher_force_prob_end: float = 0.02
+    teacher_force_mid_epoch: int = 10
+    teacher_force_end_epoch: int = 25
 
     use_autoregressive_rollout: bool = True
     rollout_use_pred_box_prob: float = 0.90
     rollout_grad_through_time: bool = True
 
+    # --------------------------------------------------
+    # Main losses
+    # --------------------------------------------------
     cls_loss_weight: float = 1.0
+    score_loss_weight: float = 2.0
     l1_loss_weight: float = 5.0
     giou_loss_weight: float = 2.0
-    final_box_aux_weight: float = 0.5
 
+    # --------------------------------------------------
+    # Backbone supervision losses
+    # --------------------------------------------------
+    backbone_cls_loss_weight: float = 0.5
+    backbone_score_loss_weight: float = 0.5
+    use_backbone_score_reg_loss: bool = True
+
+    # --------------------------------------------------
+    # Temporal / regularization losses
+    # --------------------------------------------------
     use_temporal_loss: bool = True
     temporal_loss_weight: float = 0.3
     temporal_center_weight: float = 1.0
@@ -132,17 +212,18 @@ class TrainConfig:
     use_online_validation: bool = True
     online_val_freq: int = 1
 
-    # full video 기준이라 기본 개수는 줄임
     online_val_max_sequences: int = 10
     online_val_full_video: bool = True
     online_val_visualize: bool = False
     online_val_save_dir: str = "./checkpoints/online_val"
 
-    # full video mini infer
     mini_infer_max_frames: Optional[int] = None
     mini_infer_sequence_dir: Optional[str] = None
     mini_infer_visualize: bool = True
     mini_infer_batch_interval: int = 100
+
+    save_module_probe: bool = True
+    module_probe_interval: int = 200
 
     drift_iou_threshold: float = 0.2
     drift_patience: int = 3
@@ -154,11 +235,35 @@ class TrainConfig:
     state_stability_eps: float = 1e-6
     skip_nonfinite_outputs: bool = True
 
+    # --------------------------------------------------
+    # Recovery losses
+    # --------------------------------------------------
     recovery_cls_loss_weight: float = 1.0
     recovery_score_loss_weight: float = 1.0
     recovery_l1_loss_weight: float = 5.0
     recovery_giou_loss_weight: float = 2.0
     use_recovery_score_reg_loss: bool = True
+
+    # --------------------------------------------------
+    # Dataset target_score -> score supervision blend
+    # --------------------------------------------------
+    target_score_blend_weight: float = 0.40
+    target_score_floor_scale: float = 0.40
+
+    use_score_reg_loss: bool = True
+    box_loss_type: str = "l1"
+    smooth_l1_beta: float = 0.05
+    clamp_boxes_to_unit: bool = True
+    clamp_target_scores_min: float = 0.25
+    clamp_recovery_target_scores_min: float = 0.25
+    clamp_backbone_target_scores_min: float = 0.25
+    min_box_size_norm: float = 1e-4
+
+    train_gt_crop_warmup_epoch: int = 2
+    train_crop_max_box_ratio: float = 0.60
+    train_crop_max_area_ratio: float = 0.30
+    train_crop_max_aspect_ratio: float = 6.0
+    train_crop_center_out_margin_ratio: float = 0.25
 
 
 @dataclass
@@ -194,10 +299,6 @@ class DataConfig:
     box_perturb_factor: float = 0.08
     min_box_size: float = 2.0
 
-    num_template: int = 4
-    center_jitter: float = 2.0
-    scale_jitter: float = 0.25
-
     use_absence_filter: bool = True
     exclude_cut_by_image: bool = False
     min_cover_value: float = 0.0
@@ -210,6 +311,21 @@ class DataConfig:
     horizontal_flip_prob: float = 0.5
     color_jitter_prob: float = 0.8
     grayscale_prob: float = 0.2
+
+    use_difficulty_sampling: bool = True
+    difficulty_easy_prob: float = 0.60
+    difficulty_medium_prob: float = 0.30
+    difficulty_hard_prob: float = 0.10
+
+    use_search_factor_jitter: bool = True
+    search_factor_jitter_min: float = 0.90
+    search_factor_jitter_max: float = 1.20
+
+    use_random_template_sampling: bool = True
+
+    target_score_min: float = 0.10
+    target_score_max: float = 1.00
+    target_score_difficulty_weight: float = 0.50
 
 
 @dataclass
@@ -246,7 +362,7 @@ class TestConfig:
     confidence_low: float = 0.30
     confidence_high: float = 0.75
     alpha_low: float = 0.12
-    alpha_high: float = 0.6
+    alpha_high: float = 0.60
 
     compute_mean_iou: bool = True
     compute_drift_rate: bool = True
@@ -262,23 +378,20 @@ class TestConfig:
     recovery_trigger_streak: int = 2
     recovery_max_search_factor: float = 10.0
     recovery_accept_conf: float = 0.15
-    recovery_alpha: float = 0.28
+    recovery_alpha: float = 0.42
     recovery_motion_relax: float = 2.2
     recovery_scale_relax: float = 1.6
-    recovery_soft_reset_streak: int = 7
+    recovery_soft_reset_streak: int = 4
 
     recovery_candidate_blend_alpha: float = 0.45
     recovery_max_center_shift_ratio: float = 1.45
     recovery_max_size_expand: float = 1.30
 
     recovery_force_accept_conf: float = 0.10
-    recovery_force_alpha: float = 0.52
+    recovery_force_alpha: float = 0.60
     recovery_streak_decay: int = 3
     recovery_anchor_mix_alpha: float = 0.55
 
-    # --------------------------------------------------
-    # Recovery Head usage policy
-    # --------------------------------------------------
     recovery_score_threshold: float = 0.25
     recovery_use_when_reject_streak: int = 2
 
@@ -301,9 +414,6 @@ class Config:
 
 def get_config() -> Config:
     cfg = Config()
-
-    if not hasattr(cfg.data, "num_templates"):
-        cfg.data.num_templates = cfg.data.num_template
 
     if cfg.train.temporal_unroll > cfg.data.train_sequence_length:
         cfg.train.temporal_unroll = cfg.data.train_sequence_length

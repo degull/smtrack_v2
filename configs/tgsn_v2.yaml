@@ -1,0 +1,12 @@
+model:
+  tgsn_topk: 4
+  tgsn_temp: 0.7
+  tgsn_attn_sharpen: 0.5
+  tgsn_gate_scale: 5.0
+  tgsn_gate_power: 2.0
+  tgsn_context_gain: 0.3
+  tgsn_token_energy_suppress: True
+  tgsn_energy_min_denom: 1.0
+  tgsn_use_hard_topk: True
+  tgsn_hard_topk_top1: False
+  tgsn_center_bias: 3.0

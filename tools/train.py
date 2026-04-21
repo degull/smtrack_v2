@@ -1,1571 +1,22 @@
-""" # VER1 train&infer 1:1 matching
-from __future__ import annotations
-
-import json
-import math
-import os
-import sys
-import time
-import random
-from typing import Dict, List, Optional, Tuple, Any
-
-import matplotlib.pyplot as plt
-import numpy as np
-import torch
-import torch.nn.functional as F
-from PIL import Image, ImageDraw
-from torch.utils.data import DataLoader
-
-ROOT = os.path.dirname(os.path.dirname(__file__))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-
-from configs.default import get_config
-from datasets.tracking_dataset import GOT10KTrackingDataset
-from losses.tracking_loss import build_tracking_loss_from_config
-from models.smtrack_sair import build_smtrack_sair_from_config
-from tools.tracking_step import (
-    ensure_pil_rgb,
-    preprocess_crop_to_model_tensor,
-    sample_target,
-    tracking_step,
-    box_xywh_to_image_cxcywh_norm,
-    get_tracking_policy_params,
-    xywh_to_xyxy_np,
-)
-from utils.bbox_ops import box_cxcywh_to_xyxy, box_xywh_to_xyxy, matched_box_iou
-from utils.misc import (
-    AverageMeter,
-    compute_eta,
-    ensure_dir,
-    format_time,
-    get_device,
-    set_seed,
-)
-
-IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
-
-
-def denormalize_image_tensor(
-    x: torch.Tensor,
-    mean: Tuple[float, float, float],
-    std: Tuple[float, float, float],
-) -> torch.Tensor:
-    mean_t = torch.tensor(mean, dtype=x.dtype, device=x.device).view(3, 1, 1)
-    std_t = torch.tensor(std, dtype=x.dtype, device=x.device).view(3, 1, 1)
-    x = x * std_t + mean_t
-    return x.clamp(0.0, 1.0)
-
-
-def tensor_to_pil_image(x: torch.Tensor) -> Image.Image:
-    x = x.detach().cpu().float().clamp(0.0, 1.0)
-    x = (x * 255.0).round().byte()
-    x = x.permute(1, 2, 0).numpy()
-    return Image.fromarray(x, mode="RGB")
-
-
-def draw_boxes_on_search_image(
-    search_tensor: torch.Tensor,
-    gt_box_norm: torch.Tensor,
-    pred_box_norm: torch.Tensor,
-    mean: Tuple[float, float, float],
-    std: Tuple[float, float, float],
-    save_path: str,
-    title_text: str = "",
-) -> None:
-    img = denormalize_image_tensor(search_tensor, mean, std)
-    img_pil = tensor_to_pil_image(img).convert("RGB")
-    draw = ImageDraw.Draw(img_pil)
-
-    size = img_pil.size[0]
-    gt_xyxy = (box_cxcywh_to_xyxy(gt_box_norm.unsqueeze(0)).squeeze(0) * size).detach().cpu()
-    pred_xyxy = (box_cxcywh_to_xyxy(pred_box_norm.unsqueeze(0)).squeeze(0) * size).detach().cpu()
-
-    draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
-    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
-
-    if title_text:
-        draw.text((5, 5), title_text, fill=(255, 255, 0))
-    img_pil.save(save_path)
-
-
-def draw_frame_result(
-    image: Image.Image,
-    pred_box_xywh: np.ndarray,
-    gt_box_xywh: Optional[np.ndarray],
-    frame_id: int,
-    score_raw: float,
-    final_conf: float,
-    save_path: str,
-    update_alpha: float,
-    reason: str,
-) -> None:
-    image = ensure_pil_rgb(image)
-    draw = ImageDraw.Draw(image)
-
-    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
-    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
-
-    if gt_box_xywh is not None:
-        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
-        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
-
-        pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
-        gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
-        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
-        text = (
-            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
-            f"IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
-        )
-    else:
-        text = (
-            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
-            f"alpha={update_alpha:.3f} | {reason}"
-        )
-
-    draw.text((5, 5), text, fill=(255, 255, 0))
-    image.save(save_path)
-
-
-def list_image_files(seq_dir: str) -> List[str]:
-    files = []
-    for name in sorted(os.listdir(seq_dir)):
-        if name.lower().endswith(IMG_EXTS):
-            files.append(os.path.join(seq_dir, name))
-    return files
-
-
-def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
-    if not os.path.isfile(gt_path):
-        return None
-
-    boxes = []
-    with open(gt_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            line = line.replace("\t", ",").replace(" ", ",")
-            parts = [p for p in line.split(",") if p != ""]
-            if len(parts) < 4:
-                continue
-            x, y, w, h = map(float, parts[:4])
-            boxes.append([x, y, w, h])
-
-    if len(boxes) == 0:
-        return None
-    return np.array(boxes, dtype=np.float32)
-
-
-def compute_batch_iou(pred_boxes: torch.Tensor, target_boxes: torch.Tensor) -> torch.Tensor:
-    pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
-    target_xyxy = box_cxcywh_to_xyxy(target_boxes)
-    return matched_box_iou(pred_xyxy, target_xyxy).clamp(0.0, 1.0)
-
-
-def build_quality_targets(
-    pred_boxes: torch.Tensor,
-    target_boxes: torch.Tensor,
-    valid_mask: torch.Tensor,
-) -> torch.Tensor:
-    with torch.no_grad():
-        iou = compute_batch_iou(pred_boxes.detach(), target_boxes.detach())
-        valid = valid_mask.float().view(-1)
-        quality = (iou * valid).unsqueeze(-1)
-    return quality
-
-
-def compute_temporal_smoothness_loss(
-    pred_box_seq: torch.Tensor,
-    valid_seq: Optional[torch.Tensor],
-    center_weight: float = 1.0,
-    size_weight: float = 0.25,
-) -> torch.Tensor:
-    if pred_box_seq.size(1) <= 1:
-        return pred_box_seq.new_zeros(())
-
-    centers = pred_box_seq[..., :2]
-    sizes = pred_box_seq[..., 2:]
-
-    center_diff = (centers[:, 1:] - centers[:, :-1]).abs().sum(dim=-1)
-    size_diff = (sizes[:, 1:] - sizes[:, :-1]).abs().sum(dim=-1)
-
-    loss = center_weight * center_diff + size_weight * size_diff
-    if valid_seq is not None:
-        if valid_seq.ndim == 3:
-            valid_seq = valid_seq.squeeze(-1)
-        valid_pair = valid_seq[:, 1:] * valid_seq[:, :-1]
-        denom = valid_pair.sum().clamp_min(1.0)
-        return (loss * valid_pair).sum() / denom
-    return loss.mean()
-
-
-def get_teacher_force_prob_for_epoch(cfg, epoch: int) -> float:
-    if not bool(getattr(cfg.train, "use_teacher_force_schedule", True)):
-        return float(getattr(cfg.train, "teacher_force_prob", 0.3))
-
-    p_start = float(getattr(cfg.train, "teacher_force_prob_start", 0.5))
-    p_mid = float(getattr(cfg.train, "teacher_force_prob_mid", 0.3))
-    p_end = float(getattr(cfg.train, "teacher_force_prob_end", 0.1))
-    mid_epoch = int(getattr(cfg.train, "teacher_force_mid_epoch", 40))
-    end_epoch = int(getattr(cfg.train, "teacher_force_end_epoch", 80))
-
-    if epoch <= mid_epoch:
-        return p_start
-    if epoch <= end_epoch:
-        return p_mid
-    return p_end
-
-
-def build_temporal_weights(seq_len: int, cfg, device: torch.device) -> torch.Tensor:
-    raw = tuple(getattr(cfg.train, "temporal_loss_weights", (0.10, 0.15, 0.20, 0.25, 0.30)))
-    if len(raw) == seq_len:
-        w = torch.tensor(raw, device=device, dtype=torch.float32)
-        return w / w.sum().clamp_min(1e-6)
-    w = torch.ones(seq_len, device=device, dtype=torch.float32)
-    return w / w.sum().clamp_min(1e-6)
-
-
-def stabilize_state_list(h_prev_list, cfg):
-    if h_prev_list is None:
-        return None
-    if not bool(getattr(cfg.train, "use_state_stability", True)):
-        return h_prev_list
-
-    clip_value = float(getattr(cfg.train, "state_clip_value", 10.0))
-    norm_clip_value = float(getattr(cfg.train, "state_norm_clip_value", 200.0))
-    eps = float(getattr(cfg.train, "state_stability_eps", 1e-6))
-
-    def _stabilize(x: torch.Tensor) -> torch.Tensor:
-        x = torch.clamp(x, min=-clip_value, max=clip_value)
-        flat = x.flatten(start_dim=1)
-        norms = torch.norm(flat, dim=1, keepdim=True).clamp_min(eps)
-        scale = torch.clamp(norm_clip_value / norms, max=1.0)
-        return (flat * scale).view_as(x)
-
-    if isinstance(h_prev_list, (list, tuple)):
-        out = []
-        for x in h_prev_list:
-            if torch.is_tensor(x):
-                if not torch.isfinite(x).all():
-                    return None
-                out.append(_stabilize(x))
-            else:
-                out.append(x)
-        return out
-
-    if torch.is_tensor(h_prev_list):
-        if not torch.isfinite(h_prev_list).all():
-            return None
-        return _stabilize(h_prev_list)
-
-    return h_prev_list
-
-
-def compute_state_norm(h_prev_list) -> float:
-    if h_prev_list is None:
-        return 0.0
-    vals = []
-    if isinstance(h_prev_list, (list, tuple)):
-        for x in h_prev_list:
-            if torch.is_tensor(x):
-                vals.append(x.detach().float().norm().item())
-    elif torch.is_tensor(h_prev_list):
-        vals.append(h_prev_list.detach().float().norm().item())
-    return float(sum(vals) / max(len(vals), 1)) if len(vals) > 0 else 0.0
-
-
-def maybe_reset_state_list(h_prev_list, cfg):
-    if h_prev_list is None:
-        return None
-    thr = float(getattr(cfg.train, "state_reset_threshold", 1000.0))
-    if compute_state_norm(h_prev_list) > thr:
-        return None
-    return h_prev_list
-
-
-def template_tensor_to_memory_list(template: torch.Tensor) -> List[torch.Tensor]:
-    if template.dim() == 3:
-        return [template.unsqueeze(0)]
-    if template.dim() == 4:
-        return [template[i].unsqueeze(0) for i in range(template.shape[0])]
-    raise ValueError(f"template must be [C,H,W] or [T,C,H,W], got {list(template.shape)}")
-
-
-def template_memory_to_input(template_memory: List[torch.Tensor]) -> torch.Tensor:
-    if len(template_memory) == 1:
-        return template_memory[0]
-    return torch.stack([x.squeeze(0) for x in template_memory], dim=0).unsqueeze(0)
-
-
-def update_template_memory(
-    template_memory: List[torch.Tensor],
-    new_template: torch.Tensor,
-    max_templates: int,
-    keep_initial_template: bool,
-) -> List[torch.Tensor]:
-    if max_templates <= 1:
-        return [new_template]
-    if keep_initial_template and len(template_memory) > 0:
-        initial_template = template_memory[0]
-        dynamic_templates = template_memory[1:] + [new_template]
-        dynamic_templates = dynamic_templates[-(max_templates - 1):]
-        return [initial_template] + dynamic_templates
-    updated = template_memory + [new_template]
-    return updated[-max_templates:]
-
-
-def split_paths(path_blob: Any) -> List[str]:
-    if isinstance(path_blob, str):
-        return [x for x in path_blob.split("\n") if x.strip() != ""]
-    if isinstance(path_blob, (list, tuple)):
-        return [str(x) for x in path_blob]
-    raise TypeError(f"Unsupported path blob type: {type(path_blob)}")
-
-
-def build_target_box_norm_in_crop(gt_box_xywh: np.ndarray, crop_info: Dict[str, float]) -> np.ndarray:
-    crop_x1 = crop_info["crop_x1"]
-    crop_y1 = crop_info["crop_y1"]
-    crop_size = max(float(crop_info["crop_size"]), 1e-6)
-
-    x, y, w, h = gt_box_xywh.astype(np.float32)
-    cx = x + 0.5 * w
-    cy = y + 0.5 * h
-
-    return np.clip(
-        np.array(
-            [(cx - crop_x1) / crop_size, (cy - crop_y1) / crop_size, w / crop_size, h / crop_size],
-            dtype=np.float32,
-        ),
-        0.0,
-        1.0,
-    )
-
-
-def final_box_aux_loss(
-    final_box_xywh: np.ndarray,
-    gt_box_xywh: np.ndarray,
-    img_w: int,
-    img_h: int,
-    device: torch.device,
-) -> torch.Tensor:
-    pred = torch.tensor(
-        box_xywh_to_image_cxcywh_norm(final_box_xywh, img_w, img_h),
-        dtype=torch.float32,
-        device=device,
-    ).unsqueeze(0)
-    tgt = torch.tensor(
-        box_xywh_to_image_cxcywh_norm(gt_box_xywh, img_w, img_h),
-        dtype=torch.float32,
-        device=device,
-    ).unsqueeze(0)
-    return F.smooth_l1_loss(pred, tgt)
-
-
-def run_one_sequence_rollout(
-    model,
-    criterion,
-    template: torch.Tensor,
-    init_box_xywh: torch.Tensor,
-    search_image_paths: List[str],
-    gt_box_seq: torch.Tensor,
-    valid_seq: torch.Tensor,
-    cfg,
-    device: torch.device,
-    epoch: int,
-    is_train: bool,
-):
-    mean = tuple(cfg.data.mean)
-    std = tuple(cfg.data.std)
-    final_aux_weight = float(getattr(cfg.train, "final_box_aux_weight", 0.5))
-    teacher_force_prob = get_teacher_force_prob_for_epoch(cfg, epoch)
-    max_templates = int(cfg.data.num_templates)
-    keep_initial_template = bool(getattr(cfg.train, "keep_initial_template", True))
-    params = get_tracking_policy_params(cfg)
-
-    template_memory = template_tensor_to_memory_list(template.detach().cpu())
-    current_box_xywh = init_box_xywh.detach().cpu().numpy().astype(np.float32)
-    h_prev_list = None
-
-    seq_weights = build_temporal_weights(len(search_image_paths), cfg, device=device)
-
-    step_losses, step_cls, step_l1, step_giou = [], [], [], []
-    step_ious, step_scores, step_score_targets, step_final_aux = [], [], [], []
-    step_alphas, step_final_confs = [], []
-    pred_box_seq = []
-
-    final_outputs = None
-    final_target_boxes = None
-    final_search_tensor_for_vis = None
-    last_step_result = None
-
-    reject_streak = 0
-    accept_streak = 0
-
-    for t, img_path in enumerate(search_image_paths):
-        h_prev_list = stabilize_state_list(maybe_reset_state_list(h_prev_list, cfg), cfg)
-
-        img = ensure_pil_rgb(Image.open(img_path).convert("RGB"))
-        img_w, img_h = img.size
-        gt_box_xywh = gt_box_seq[t].detach().cpu().numpy().astype(np.float32)
-
-        template_input_t = template_memory_to_input(template_memory).to(device)
-
-        step_result = tracking_step(
-            model=model,
-            template_input_t=template_input_t,
-            image=img,
-            current_box_xywh=current_box_xywh,
-            h_prev_list=h_prev_list,
-            cfg=cfg,
-            device=device,
-            reject_streak=reject_streak,
-            accept_streak=accept_streak,
-        )
-
-        outputs = step_result.outputs
-        pred_boxes_t = outputs["pred_boxes"]
-        pred_scores_t = outputs["pred_scores"]
-        pred_score = step_result.pred_score
-
-        target_box_norm_np = build_target_box_norm_in_crop(gt_box_xywh, step_result.crop_info)
-        target_boxes_t = torch.from_numpy(target_box_norm_np).unsqueeze(0).to(device=device, dtype=torch.float32)
-        valid_mask_t = valid_seq[t].view(1, -1).to(device)
-
-        target_scores_t = build_quality_targets(
-            pred_boxes=pred_boxes_t,
-            target_boxes=target_boxes_t,
-            valid_mask=valid_mask_t,
-        )
-
-        raw_loss_t, loss_dict_t = criterion(
-            pred_boxes=pred_boxes_t,
-            pred_scores=pred_scores_t,
-            target_boxes=target_boxes_t,
-            target_scores=target_scores_t,
-            return_aux=True,
-        )
-
-        aux_final_loss_t = final_box_aux_loss(
-            final_box_xywh=step_result.final_box_xywh,
-            gt_box_xywh=gt_box_xywh,
-            img_w=img_w,
-            img_h=img_h,
-            device=device,
-        )
-
-        total_loss_t = raw_loss_t + final_aux_weight * aux_final_loss_t
-        if not torch.isfinite(total_loss_t):
-            return None, None, None, None, {
-                "skip_batch": True,
-                "skip_reason": "nonfinite_loss",
-            }
-
-        step_losses.append(total_loss_t)
-        step_cls.append(loss_dict_t["loss_cls"])
-        step_l1.append(loss_dict_t["loss_l1"])
-        step_giou.append(loss_dict_t["loss_giou"])
-        step_final_aux.append(aux_final_loss_t)
-        step_alphas.append(torch.tensor(step_result.update_alpha, device=device))
-        step_final_confs.append(torch.tensor(step_result.final_confidence, device=device))
-
-        with torch.no_grad():
-            step_ious.append(compute_batch_iou(pred_boxes_t.detach(), target_boxes_t.detach()).mean())
-            step_scores.append(pred_scores_t.detach().sigmoid().mean())
-            step_score_targets.append(target_scores_t.detach().mean())
-
-        pred_box_seq.append(pred_boxes_t)
-        current_box_xywh = step_result.final_box_xywh.copy()
-        h_prev_list = step_result.h_prev_list_next
-        reject_streak = step_result.reject_streak_next
-        accept_streak = step_result.accept_streak_next
-
-        if (
-            pred_score >= params.template_update_score_threshold
-            and reject_streak == 0
-            and params.template_update_interval > 0
-            and ((t + 1) % params.template_update_interval == 0)
-        ):
-            use_teacher_force_box = is_train and (random.random() < teacher_force_prob)
-            template_box_xywh = gt_box_xywh.copy() if use_teacher_force_box else current_box_xywh.copy()
-            new_template_crop, _ = sample_target(
-                img,
-                template_box_xywh,
-                search_area_factor=cfg.data.template_factor,
-                output_size=cfg.model.template_size,
-            )
-            new_template_t = preprocess_crop_to_model_tensor(
-                new_template_crop,
-                mean,
-                std,
-                device=torch.device("cpu"),
-            )
-            template_memory = update_template_memory(
-                template_memory=template_memory,
-                new_template=new_template_t,
-                max_templates=max_templates,
-                keep_initial_template=keep_initial_template,
-            )
-
-        final_outputs = outputs
-        final_target_boxes = target_boxes_t
-        final_search_tensor_for_vis = step_result.search_tensor
-        last_step_result = step_result
-
-    weighted_loss = torch.stack(step_losses) * seq_weights
-    total_loss = weighted_loss.sum()
-
-    agg_loss_dict = {
-        "loss_cls": (torch.stack(step_cls) * seq_weights).sum(),
-        "loss_l1": (torch.stack(step_l1) * seq_weights).sum(),
-        "loss_giou": (torch.stack(step_giou) * seq_weights).sum(),
-        "loss_final_aux": (torch.stack(step_final_aux) * seq_weights).sum(),
-    }
-
-    temporal_loss = torch.tensor(0.0, device=device)
-    if bool(getattr(cfg.train, "use_temporal_loss", True)) and len(pred_box_seq) > 1:
-        pred_box_seq_t = torch.stack(pred_box_seq, dim=1)
-        temporal_loss = compute_temporal_smoothness_loss(
-            pred_box_seq=pred_box_seq_t,
-            valid_seq=valid_seq.unsqueeze(0).to(device),
-            center_weight=float(getattr(cfg.train, "temporal_center_weight", 1.0)),
-            size_weight=float(getattr(cfg.train, "temporal_size_weight", 0.25)),
-        )
-        total_loss = total_loss + float(getattr(cfg.train, "temporal_loss_weight", 0.3)) * temporal_loss
-
-    stats = {
-        "iou": float((torch.stack(step_ious) * seq_weights).sum().item()),
-        "score": float((torch.stack(step_scores) * seq_weights).sum().item()),
-        "score_tgt": float((torch.stack(step_score_targets) * seq_weights).sum().item()),
-        "alpha": float((torch.stack(step_alphas) * seq_weights).sum().item()),
-        "final_confidence": float((torch.stack(step_final_confs) * seq_weights).sum().item()),
-        "seq_len": len(search_image_paths),
-        "state_norm": compute_state_norm(h_prev_list),
-        "teacher_force_prob": float(teacher_force_prob),
-        "temporal_loss": float(temporal_loss.item()),
-        "final_search_tensor_for_vis": final_search_tensor_for_vis,
-        "last_step_result": last_step_result,
-        "skip_batch": False,
-    }
-
-    return total_loss, agg_loss_dict, final_outputs, final_target_boxes, stats
-
-
-def parse_temporal_batch(batch: Dict[str, Any]):
-    return (
-        batch["template"],
-        batch["init_box_xywh"].float(),
-        batch["search_gt_bbox_xywh_seq"].float(),
-        batch["valid_seq"].float(),
-        batch["search_image_paths_str"],
-    )
-
-
-def build_fixed_mini_infer_sequence(cfg, split: str = "val") -> Optional[str]:
-    seq_dir_from_cfg = getattr(cfg.train, "mini_infer_sequence_dir", None)
-    if seq_dir_from_cfg is not None and str(seq_dir_from_cfg).strip() != "":
-        if os.path.isdir(seq_dir_from_cfg):
-            return seq_dir_from_cfg
-
-    split_dir = os.path.join(cfg.data.data_root, split)
-    if not os.path.isdir(split_dir):
-        return None
-
-    seq_names = sorted(os.listdir(split_dir))
-    for name in seq_names:
-        seq_dir = os.path.join(split_dir, name)
-        gt_path = os.path.join(seq_dir, "groundtruth.txt")
-        if os.path.isdir(seq_dir) and os.path.isfile(gt_path):
-            return seq_dir
-    return None
-
-
-@torch.no_grad()
-def run_fixed_mini_infer(
-    model,
-    cfg,
-    device: torch.device,
-    seq_dir: str,
-    save_dir: Optional[str] = None,
-    max_frames: Optional[int] = None,
-):
-    image_paths = list_image_files(seq_dir)
-    gt_boxes = load_gt_boxes(os.path.join(seq_dir, "groundtruth.txt"))
-    if len(image_paths) == 0 or gt_boxes is None or len(gt_boxes) == 0:
-        return None
-
-    if max_frames is not None:
-        image_paths = image_paths[:max_frames]
-        gt_boxes = gt_boxes[:max_frames]
-
-    mean = tuple(cfg.data.mean)
-    std = tuple(cfg.data.std)
-    params = get_tracking_policy_params(cfg)
-
-    first_img = ensure_pil_rgb(Image.open(image_paths[0]).convert("RGB"))
-    first_box = gt_boxes[0].copy()
-
-    template_crop, _ = sample_target(
-        first_img,
-        first_box,
-        search_area_factor=cfg.data.template_factor,
-        output_size=cfg.model.template_size,
-    )
-    template_t = preprocess_crop_to_model_tensor(template_crop, mean, std, device=device)
-
-    max_templates = int(cfg.data.num_templates)
-    template_memory = [template_t.clone() for _ in range(max_templates)]
-
-    current_box_xywh = first_box.copy()
-    h_prev_list = None
-    reject_streak = 0
-    accept_streak = 0
-
-    pred_boxes = [current_box_xywh.copy()]
-    frame_scores = [1.0]
-    frame_final_confs = [1.0]
-    reject_flags = [0]
-    reasons = ["init_gt"]
-
-    if save_dir is not None:
-        ensure_dir(save_dir)
-        draw_frame_result(
-            image=first_img.copy(),
-            pred_box_xywh=current_box_xywh,
-            gt_box_xywh=gt_boxes[0],
-            frame_id=1,
-            score_raw=1.0,
-            final_conf=1.0,
-            save_path=os.path.join(save_dir, "00000001.jpg"),
-            update_alpha=1.0,
-            reason="init_gt",
-        )
-
-    for idx in range(1, len(image_paths)):
-        img = ensure_pil_rgb(Image.open(image_paths[idx]).convert("RGB"))
-
-        if len(template_memory) == 1:
-            template_input_t = template_memory[0]
-        else:
-            template_input_t = torch.stack([x.squeeze(0) for x in template_memory], dim=0).unsqueeze(0)
-
-        step_result = tracking_step(
-            model=model,
-            template_input_t=template_input_t.to(device),
-            image=img,
-            current_box_xywh=current_box_xywh,
-            h_prev_list=h_prev_list,
-            cfg=cfg,
-            device=device,
-            reject_streak=reject_streak,
-            accept_streak=accept_streak,
-        )
-
-        current_box_xywh = step_result.final_box_xywh.copy()
-        h_prev_list = step_result.h_prev_list_next
-        reject_streak = step_result.reject_streak_next
-        accept_streak = step_result.accept_streak_next
-
-        pred_boxes.append(current_box_xywh.copy())
-        frame_scores.append(float(step_result.pred_score))
-        frame_final_confs.append(float(step_result.final_confidence))
-        reject_flags.append(1 if step_result.hard_reject else 0)
-        reasons.append(step_result.reason)
-
-        if (
-            step_result.pred_score >= params.template_update_score_threshold
-            and reject_streak == 0
-            and params.template_update_interval > 0
-            and (idx % params.template_update_interval) == 0
-        ):
-            new_template_crop, _ = sample_target(
-                img,
-                current_box_xywh,
-                search_area_factor=cfg.data.template_factor,
-                output_size=cfg.model.template_size,
-            )
-            new_template_t = preprocess_crop_to_model_tensor(new_template_crop, mean, std, device=device)
-            template_memory.append(new_template_t)
-            if len(template_memory) > max_templates:
-                template_memory = template_memory[-max_templates:]
-
-        if save_dir is not None:
-            draw_frame_result(
-                image=img.copy(),
-                pred_box_xywh=current_box_xywh,
-                gt_box_xywh=gt_boxes[idx] if idx < len(gt_boxes) else None,
-                frame_id=idx + 1,
-                score_raw=float(step_result.pred_score),
-                final_conf=float(step_result.final_confidence),
-                save_path=os.path.join(save_dir, f"{idx+1:08d}.jpg"),
-                update_alpha=float(step_result.update_alpha),
-                reason=step_result.reason,
-            )
-
-    pred_t = torch.tensor(np.stack(pred_boxes), dtype=torch.float32)
-    gt_t = torch.tensor(gt_boxes[:len(pred_boxes)], dtype=torch.float32)
-    ious = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t)).cpu().numpy()
-
-    mean_iou = float(np.mean(ious))
-    last_iou = float(ious[-1])
-    avg_score = float(np.mean(frame_scores))
-    avg_final_conf = float(np.mean(frame_final_confs))
-    num_rejects = int(np.sum(reject_flags))
-
-    max_reject_streak = 0
-    cur = 0
-    for r in reject_flags:
-        if r == 1:
-            cur += 1
-            max_reject_streak = max(max_reject_streak, cur)
-        else:
-            cur = 0
-
-    return {
-        "sequence_dir": seq_dir,
-        "num_frames": len(pred_boxes),
-        "mean_iou": mean_iou,
-        "last_iou": last_iou,
-        "avg_score": avg_score,
-        "avg_final_confidence": avg_final_conf,
-        "num_rejects": num_rejects,
-        "max_reject_streak": max_reject_streak,
-        "final_reason": reasons[-1],
-    }
-
-
-def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train: bool):
-    template_batch, init_box_batch, gt_seq_batch, valid_seq_batch, paths_blob_batch = parse_temporal_batch(batch)
-    batch_size = template_batch.shape[0]
-
-    loss_list, cls_list, l1_list, giou_list = [], [], [], []
-    iou_list, score_list, score_tgt_list = [], [], []
-    alpha_list, final_conf_list = [], []
-    seq_len_list, state_norm_list, temp_loss_list, tf_prob_list = [], [], [], []
-
-    final_outputs_any = None
-    final_target_any = None
-    final_search_tensor_any = None
-    last_step_result_any = None
-    skipped = 0
-
-    for b in range(batch_size):
-        paths_b = split_paths(paths_blob_batch[b])
-        loss_b, loss_dict_b, final_outputs_b, final_target_b, stats_b = run_one_sequence_rollout(
-            model=model,
-            criterion=criterion,
-            template=template_batch[b],
-            init_box_xywh=init_box_batch[b],
-            search_image_paths=paths_b,
-            gt_box_seq=gt_seq_batch[b],
-            valid_seq=valid_seq_batch[b],
-            cfg=cfg,
-            device=device,
-            epoch=epoch,
-            is_train=is_train,
-        )
-
-        if stats_b is not None and stats_b.get("skip_batch", False):
-            skipped += 1
-            continue
-
-        loss_list.append(loss_b)
-        cls_list.append(loss_dict_b["loss_cls"])
-        l1_list.append(loss_dict_b["loss_l1"])
-        giou_list.append(loss_dict_b["loss_giou"])
-        iou_list.append(torch.tensor(stats_b["iou"], device=device))
-        score_list.append(torch.tensor(stats_b["score"], device=device))
-        score_tgt_list.append(torch.tensor(stats_b["score_tgt"], device=device))
-        alpha_list.append(torch.tensor(stats_b["alpha"], device=device))
-        final_conf_list.append(torch.tensor(stats_b["final_confidence"], device=device))
-        seq_len_list.append(torch.tensor(float(stats_b["seq_len"]), device=device))
-        state_norm_list.append(torch.tensor(stats_b["state_norm"], device=device))
-        temp_loss_list.append(torch.tensor(stats_b["temporal_loss"], device=device))
-        tf_prob_list.append(torch.tensor(stats_b["teacher_force_prob"], device=device))
-
-        final_outputs_any = final_outputs_b
-        final_target_any = final_target_b
-        final_search_tensor_any = stats_b.get("final_search_tensor_for_vis", None)
-        last_step_result_any = stats_b.get("last_step_result", None)
-
-    if len(loss_list) == 0:
-        return None, None, None, None, {"skip_batch": True, "skip_reason": "all_samples_skipped"}, None
-
-    out_loss = torch.stack(loss_list).mean()
-    out_dict = {
-        "loss_cls": torch.stack(cls_list).mean(),
-        "loss_l1": torch.stack(l1_list).mean(),
-        "loss_giou": torch.stack(giou_list).mean(),
-    }
-    stats = {
-        "iou": float(torch.stack(iou_list).mean().item()),
-        "score": float(torch.stack(score_list).mean().item()),
-        "score_tgt": float(torch.stack(score_tgt_list).mean().item()),
-        "alpha": float(torch.stack(alpha_list).mean().item()),
-        "final_confidence": float(torch.stack(final_conf_list).mean().item()),
-        "seq_len": float(torch.stack(seq_len_list).mean().item()),
-        "state_norm": float(torch.stack(state_norm_list).mean().item()),
-        "teacher_force_prob": float(torch.stack(tf_prob_list).mean().item()),
-        "temporal_loss": float(torch.stack(temp_loss_list).mean().item()),
-        "last_step_result": last_step_result_any,
-        "skip_batch": False,
-        "skipped_samples": skipped,
-    }
-    return out_loss, out_dict, final_outputs_any, final_target_any, stats, final_search_tensor_any
-
-
-@torch.no_grad()
-def run_mid_batch_mini_infer(
-    model,
-    cfg,
-    device: torch.device,
-    fixed_seq_dir: Optional[str],
-    batch_idx: int,
-    epoch: int,
-    mini_infer_dir: str,
-):
-    if fixed_seq_dir is None:
-        return None
-
-    save_vis = bool(getattr(cfg.train, "mini_infer_visualize", False))
-    max_frames = int(getattr(cfg.train, "mini_infer_max_frames", 7))
-    save_dir = None
-    if save_vis:
-        save_dir = os.path.join(mini_infer_dir, f"epoch_{epoch:03d}_batch_{batch_idx:04d}")
-
-    return run_fixed_mini_infer(
-        model=model,
-        cfg=cfg,
-        device=device,
-        seq_dir=fixed_seq_dir,
-        save_dir=save_dir,
-        max_frames=max_frames,
-    )
-
-
-def train_one_epoch(
-    model,
-    criterion,
-    optimizer,
-    scaler,
-    loader,
-    device,
-    cfg,
-    epoch: int,
-    total_epochs: int,
-    epoch_start_time: float,
-    preview_dir: str,
-    fixed_seq_dir: Optional[str],
-    mini_infer_dir: str,
-):
-    model.train()
-
-    loss_meter = AverageMeter("loss")
-    cls_meter = AverageMeter("cls")
-    l1_meter = AverageMeter("l1")
-    giou_meter = AverageMeter("giou")
-    iou_meter = AverageMeter("iou")
-    score_meter = AverageMeter("score")
-    score_target_meter = AverageMeter("score_tgt")
-    alpha_meter = AverageMeter("alpha")
-    final_conf_meter = AverageMeter("final_conf")
-    seq_len_meter = AverageMeter("seq_len")
-    state_norm_meter = AverageMeter("state_norm")
-    temp_loss_meter = AverageMeter("temp_loss")
-    tf_prob_meter = AverageMeter("tf_prob")
-
-    num_batches = len(loader)
-    skipped_batches = 0
-    mini_infer_interval = int(getattr(cfg.train, "mini_infer_batch_interval", 200))
-
-    for batch_idx, batch in enumerate(loader, start=1):
-        optimizer.zero_grad(set_to_none=True)
-
-        with torch.amp.autocast("cuda", enabled=(cfg.train.amp and device.type == "cuda")):
-            loss, loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor = run_batch_rollout(
-                model=model,
-                criterion=criterion,
-                batch=batch,
-                cfg=cfg,
-                device=device,
-                epoch=epoch,
-                is_train=True,
-            )
-
-        if stats is not None and stats.get("skip_batch", False):
-            skipped_batches += 1
-            continue
-        if loss is None or (not torch.isfinite(loss)):
-            skipped_batches += 1
-            continue
-
-        if cfg.train.amp and device.type == "cuda":
-            scaler.scale(loss).backward()
-            if getattr(cfg.train, "clip_grad", None) is not None and cfg.train.clip_grad > 0:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.clip_grad)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            if getattr(cfg.train, "clip_grad", None) is not None and cfg.train.clip_grad > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.clip_grad)
-            optimizer.step()
-
-        pred_boxes = final_outputs["pred_boxes"]
-        pred_scores = final_outputs["pred_scores"]
-
-        loss_meter.update(loss.item(), 1)
-        cls_meter.update(loss_dict["loss_cls"].item(), 1)
-        l1_meter.update(loss_dict["loss_l1"].item(), 1)
-        giou_meter.update(loss_dict["loss_giou"].item(), 1)
-        iou_meter.update(stats["iou"], 1)
-        score_meter.update(stats["score"], 1)
-        score_target_meter.update(stats["score_tgt"], 1)
-        alpha_meter.update(stats["alpha"], 1)
-        final_conf_meter.update(stats["final_confidence"], 1)
-        seq_len_meter.update(stats["seq_len"], 1)
-        state_norm_meter.update(stats["state_norm"], 1)
-        temp_loss_meter.update(stats["temporal_loss"], 1)
-        tf_prob_meter.update(stats["teacher_force_prob"], 1)
-
-        epoch_eta = compute_eta(epoch_start_time, batch_idx, num_batches)
-        lr_now = optimizer.param_groups[0]["lr"]
-
-        print(
-            f"[Train] Epoch {epoch:03d}/{total_epochs:03d} | "
-            f"Batch {batch_idx:04d}/{num_batches:04d} | "
-            f"Loss {loss_meter.avg:.4f} | "
-            f"Cls {cls_meter.avg:.4f} | "
-            f"L1 {l1_meter.avg:.4f} | "
-            f"GIoU {giou_meter.avg:.4f} | "
-            f"IoU {iou_meter.avg:.4f} | "
-            f"ScoreRaw {score_meter.avg:.4f} | "
-            f"ScoreTgt {score_target_meter.avg:.4f} | "
-            f"Alpha {alpha_meter.avg:.4f} | "
-            f"FinalConf {final_conf_meter.avg:.4f} | "
-            f"Temp {temp_loss_meter.avg:.4f} | "
-            f"TFProb {tf_prob_meter.avg:.3f} | "
-            f"SeqLen {seq_len_meter.avg:.2f} | "
-            f"StateNorm {state_norm_meter.avg:.4f} | "
-            f"Skipped {skipped_batches} | "
-            f"LR {lr_now:.6e} | ETA {epoch_eta}"
-        )
-
-        if batch_idx == 1 and final_outputs is not None and final_target_boxes is not None and final_search_tensor is not None:
-            ensure_dir(preview_dir)
-            save_path = os.path.join(preview_dir, f"train_epoch_{epoch:03d}.jpg")
-            title = (
-                f"Train E{epoch:03d} "
-                f"IoU={stats['iou']:.3f} "
-                f"ScoreRaw={pred_scores.detach().sigmoid().mean().item():.3f} "
-                f"Alpha={stats['alpha']:.3f} "
-                f"FinalConf={stats['final_confidence']:.3f}"
-            )
-            draw_boxes_on_search_image(
-                search_tensor=final_search_tensor,
-                gt_box_norm=final_target_boxes[0].detach().cpu(),
-                pred_box_norm=pred_boxes[0].detach().cpu(),
-                mean=cfg.data.mean,
-                std=cfg.data.std,
-                save_path=save_path,
-                title_text=title,
-            )
-
-        if fixed_seq_dir is not None and mini_infer_interval > 0 and (batch_idx % mini_infer_interval == 0):
-            model.eval()
-            mid_stats = run_mid_batch_mini_infer(
-                model=model,
-                cfg=cfg,
-                device=device,
-                fixed_seq_dir=fixed_seq_dir,
-                batch_idx=batch_idx,
-                epoch=epoch,
-                mini_infer_dir=mini_infer_dir,
-            )
-            model.train()
-
-            if mid_stats is not None:
-                print(
-                    f"[Mini Infer @ Batch] Epoch {epoch:03d} | Batch {batch_idx:04d} | "
-                    f"MeanIoU {mid_stats['mean_iou']:.4f} | "
-                    f"LastIoU {mid_stats['last_iou']:.4f} | "
-                    f"ScoreRaw {mid_stats['avg_score']:.4f} | "
-                    f"FinalConf {mid_stats['avg_final_confidence']:.4f} | "
-                    f"Rejects {mid_stats['num_rejects']} | "
-                    f"MaxRejectStreak {mid_stats['max_reject_streak']}"
-                )
-
-    return {
-        "loss": loss_meter.avg,
-        "cls": cls_meter.avg,
-        "l1": l1_meter.avg,
-        "giou": giou_meter.avg,
-        "iou": iou_meter.avg,
-        "score": score_meter.avg,
-        "alpha": alpha_meter.avg,
-        "final_confidence": final_conf_meter.avg,
-        "seq_len": seq_len_meter.avg,
-        "state_norm": state_norm_meter.avg,
-        "temporal_loss": temp_loss_meter.avg,
-        "teacher_force_prob": tf_prob_meter.avg,
-        "skipped_batches": skipped_batches,
-    }
-
-
-@torch.no_grad()
-def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_epochs: int, preview_dir: str):
-    model.eval()
-
-    loss_meter = AverageMeter("loss")
-    cls_meter = AverageMeter("cls")
-    l1_meter = AverageMeter("l1")
-    giou_meter = AverageMeter("giou")
-    iou_meter = AverageMeter("iou")
-    score_meter = AverageMeter("score")
-    score_target_meter = AverageMeter("score_tgt")
-    alpha_meter = AverageMeter("alpha")
-    final_conf_meter = AverageMeter("final_conf")
-    seq_len_meter = AverageMeter("seq_len")
-    state_norm_meter = AverageMeter("state_norm")
-    temp_loss_meter = AverageMeter("temp_loss")
-
-    num_batches = len(loader)
-    start_time = time.time()
-    skipped_batches = 0
-
-    for batch_idx, batch in enumerate(loader, start=1):
-        loss, loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor = run_batch_rollout(
-            model=model,
-            criterion=criterion,
-            batch=batch,
-            cfg=cfg,
-            device=device,
-            epoch=epoch,
-            is_train=False,
-        )
-
-        if stats is not None and stats.get("skip_batch", False):
-            skipped_batches += 1
-            continue
-        if loss is None or (not torch.isfinite(loss)):
-            skipped_batches += 1
-            continue
-
-        pred_boxes = final_outputs["pred_boxes"]
-        pred_scores = final_outputs["pred_scores"]
-
-        loss_meter.update(loss.item(), 1)
-        cls_meter.update(loss_dict["loss_cls"].item(), 1)
-        l1_meter.update(loss_dict["loss_l1"].item(), 1)
-        giou_meter.update(loss_dict["loss_giou"].item(), 1)
-        iou_meter.update(stats["iou"], 1)
-        score_meter.update(stats["score"], 1)
-        score_target_meter.update(stats["score_tgt"], 1)
-        alpha_meter.update(stats["alpha"], 1)
-        final_conf_meter.update(stats["final_confidence"], 1)
-        seq_len_meter.update(stats["seq_len"], 1)
-        state_norm_meter.update(stats["state_norm"], 1)
-        temp_loss_meter.update(stats["temporal_loss"], 1)
-
-        eta = compute_eta(start_time, batch_idx, num_batches)
-        print(
-            f"[Valid] Epoch {epoch:03d}/{total_epochs:03d} | "
-            f"Batch {batch_idx:04d}/{num_batches:04d} | "
-            f"Loss {loss_meter.avg:.4f} | "
-            f"Cls {cls_meter.avg:.4f} | "
-            f"L1 {l1_meter.avg:.4f} | "
-            f"GIoU {giou_meter.avg:.4f} | "
-            f"IoU {iou_meter.avg:.4f} | "
-            f"ScoreRaw {score_meter.avg:.4f} | "
-            f"ScoreTgt {score_target_meter.avg:.4f} | "
-            f"Alpha {alpha_meter.avg:.4f} | "
-            f"FinalConf {final_conf_meter.avg:.4f} | "
-            f"Temp {temp_loss_meter.avg:.4f} | "
-            f"SeqLen {seq_len_meter.avg:.2f} | "
-            f"StateNorm {state_norm_meter.avg:.4f} | "
-            f"Skipped {skipped_batches} | ETA {eta}"
-        )
-
-        if batch_idx == 1 and final_outputs is not None and final_target_boxes is not None and final_search_tensor is not None:
-            ensure_dir(preview_dir)
-            save_path = os.path.join(preview_dir, f"val_epoch_{epoch:03d}.jpg")
-            title = (
-                f"Val E{epoch:03d} "
-                f"IoU={stats['iou']:.3f} "
-                f"ScoreRaw={pred_scores.detach().sigmoid().mean().item():.3f} "
-                f"Alpha={stats['alpha']:.3f} "
-                f"FinalConf={stats['final_confidence']:.3f}"
-            )
-            draw_boxes_on_search_image(
-                search_tensor=final_search_tensor,
-                gt_box_norm=final_target_boxes[0].detach().cpu(),
-                pred_box_norm=pred_boxes[0].detach().cpu(),
-                mean=cfg.data.mean,
-                std=cfg.data.std,
-                save_path=save_path,
-                title_text=title,
-            )
-
-    return {
-        "loss": loss_meter.avg,
-        "cls": cls_meter.avg,
-        "l1": l1_meter.avg,
-        "giou": giou_meter.avg,
-        "iou": iou_meter.avg,
-        "score": score_meter.avg,
-        "alpha": alpha_meter.avg,
-        "final_confidence": final_conf_meter.avg,
-        "seq_len": seq_len_meter.avg,
-        "state_norm": state_norm_meter.avg,
-        "temporal_loss": temp_loss_meter.avg,
-        "skipped_batches": skipped_batches,
-    }
-
-
-@torch.no_grad()
-def validate_online_style(model, loader, device, cfg, epoch: int):
-    model.eval()
-
-    mean_iou_meter = AverageMeter("online_mean_iou")
-    drift_rate_meter = AverageMeter("online_drift_rate")
-    success_rate_meter = AverageMeter("online_success_rate")
-
-    drift_iou_thr = float(getattr(cfg.train, "drift_iou_threshold", 0.2))
-    drift_patience = int(getattr(cfg.train, "drift_patience", 3))
-    max_batches = int(getattr(cfg.train, "online_val_max_sequences", 50))
-    criterion = build_tracking_loss_from_config(cfg).to(device)
-
-    num_done = 0
-    for batch in loader:
-        if num_done >= max_batches:
-            break
-
-        template_batch, init_box_batch, gt_seq_batch, valid_seq_batch, paths_blob_batch = parse_temporal_batch(batch)
-        B = template_batch.shape[0]
-
-        for b in range(B):
-            if num_done >= max_batches:
-                break
-            paths_b = split_paths(paths_blob_batch[b])
-
-            _, _, _, _, stats = run_one_sequence_rollout(
-                model=model,
-                criterion=criterion,
-                template=template_batch[b],
-                init_box_xywh=init_box_batch[b],
-                search_image_paths=paths_b,
-                gt_box_seq=gt_seq_batch[b],
-                valid_seq=valid_seq_batch[b],
-                cfg=cfg,
-                device=device,
-                epoch=epoch,
-                is_train=False,
-            )
-            if stats is None or stats.get("skip_batch", False):
-                continue
-
-            mean_iou_b = stats["iou"]
-            drift_rate_b = 1.0 if mean_iou_b < drift_iou_thr else 0.0
-            success_rate_b = 0.0 if drift_rate_b > 0.5 and drift_patience <= 1 else 1.0
-
-            mean_iou_meter.update(mean_iou_b, 1)
-            drift_rate_meter.update(drift_rate_b, 1)
-            success_rate_meter.update(success_rate_b, 1)
-            num_done += 1
-
-    return {
-        "mean_iou": mean_iou_meter.avg,
-        "drift_rate": drift_rate_meter.avg,
-        "success_rate": success_rate_meter.avg,
-        "num_sequences": num_done,
-    }
-
-
-class WarmupCosineScheduler:
-    def __init__(self, optimizer, base_lr, min_lr, total_epochs, warmup_epochs=5):
-        self.optimizer = optimizer
-        self.base_lr = float(base_lr)
-        self.min_lr = float(min_lr)
-        self.total_epochs = int(total_epochs)
-        self.warmup_epochs = int(max(0, warmup_epochs))
-        self.last_epoch = 0
-
-    def step(self):
-        self.last_epoch += 1
-        lr = self.get_lr(self.last_epoch)
-        for param_group in self.optimizer.param_groups:
-            param_group["lr"] = lr
-
-    def get_lr(self, epoch: int) -> float:
-        if self.warmup_epochs > 0 and epoch <= self.warmup_epochs:
-            return self.base_lr * (epoch / float(self.warmup_epochs))
-        if self.total_epochs <= self.warmup_epochs:
-            return self.min_lr
-        progress = (epoch - self.warmup_epochs) / float(self.total_epochs - self.warmup_epochs)
-        progress = min(max(progress, 0.0), 1.0)
-        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return self.min_lr + (self.base_lr - self.min_lr) * cosine
-
-    def state_dict(self):
-        return {
-            "base_lr": self.base_lr,
-            "min_lr": self.min_lr,
-            "total_epochs": self.total_epochs,
-            "warmup_epochs": self.warmup_epochs,
-            "last_epoch": self.last_epoch,
-        }
-
-
-def save_checkpoint(model, optimizer, scheduler, scaler, epoch: int, history: Dict[str, List[float]], save_path: str) -> None:
-    torch.save(
-        {
-            "epoch": epoch,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict() if scheduler is not None else None,
-            "scaler": scaler.state_dict() if scaler is not None else None,
-            "history": history,
-        },
-        save_path,
-    )
-
-
-def save_history_json(history: Dict[str, List[float]], save_path: str) -> None:
-    with open(save_path, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
-
-
-def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None:
-    ensure_dir(save_dir)
-    epochs = list(range(1, len(history["train_loss"]) + 1))
-
-    def _save_curve(y1, y2, title, ylabel, fname, label1, label2):
-        plt.figure(figsize=(8, 5))
-        plt.plot(epochs, y1, label=label1)
-        plt.plot(epochs, y2, label=label2)
-        plt.xlabel("Epoch")
-        plt.ylabel(ylabel)
-        plt.title(title)
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.savefig(os.path.join(save_dir, fname))
-        plt.close()
-
-    _save_curve(history["train_loss"], history["val_loss"], "Training / Validation Loss", "Loss", "loss_curve.png", "train_loss", "val_loss")
-    _save_curve(history["train_iou"], history["val_iou"], "Training / Validation IoU", "IoU", "iou_curve.png", "train_iou", "val_iou")
-    _save_curve(history["train_score"], history["val_score"], "Training / Validation ScoreRaw", "ScoreRaw", "score_curve.png", "train_score", "val_score")
-    _save_curve(history["train_final_confidence"], history["val_final_confidence"], "Training / Validation Final Confidence", "Final Confidence", "final_conf_curve.png", "train_final_conf", "val_final_conf")
-    _save_curve(history["online_val_mean_iou"], history["mini_infer_mean_iou"], "Online Val / Mini Infer Mean IoU", "Mean IoU", "tracking_quality_curve.png", "online_val_mean_iou", "mini_infer_mean_iou")
-
-    plt.figure(figsize=(8, 5))
-    plt.plot(epochs, history["online_val_drift_rate"], label="online_val_drift_rate")
-    plt.plot(epochs, history["mini_infer_rejects"], label="mini_infer_rejects")
-    plt.xlabel("Epoch")
-    plt.ylabel("Value")
-    plt.title("Drift / Reject Trend")
-    plt.legend()
-    plt.grid(True)
-    plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, "drift_reject_curve.png"))
-    plt.close()
-
-
-def main():
-    cfg = get_config()
-    set_seed(cfg.train.seed)
-
-    device = get_device()
-    print(f"[Device] {device}")
-
-    exp_dir = os.path.join(cfg.train.output_dir, cfg.train.exp_name)
-    ckpt_dir = os.path.join(exp_dir, "checkpoints")
-    vis_dir = os.path.join(exp_dir, "visualizations")
-    curve_dir = os.path.join(exp_dir, "curves")
-    mini_infer_dir = os.path.join(exp_dir, "mini_infer")
-
-    ensure_dir(exp_dir)
-    ensure_dir(ckpt_dir)
-    ensure_dir(vis_dir)
-    ensure_dir(curve_dir)
-    ensure_dir(mini_infer_dir)
-
-    train_dataset = GOT10KTrackingDataset(cfg=cfg, split="train", transform=None, normalize=True)
-    val_dataset = GOT10KTrackingDataset(cfg=cfg, split="val", transform=None, normalize=True)
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=cfg.train.batch_size,
-        shuffle=True,
-        num_workers=cfg.train.num_workers,
-        pin_memory=cfg.train.pin_memory,
-        drop_last=True,
-        persistent_workers=cfg.train.num_workers > 0,
-        prefetch_factor=cfg.train.prefetch_factor if cfg.train.num_workers > 0 else None,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=cfg.train.batch_size,
-        shuffle=False,
-        num_workers=cfg.train.num_workers,
-        pin_memory=cfg.train.pin_memory,
-        drop_last=False,
-        persistent_workers=cfg.train.num_workers > 0,
-        prefetch_factor=cfg.train.prefetch_factor if cfg.train.num_workers > 0 else None,
-    )
-
-    model = build_smtrack_sair_from_config(cfg).to(device)
-    criterion = build_tracking_loss_from_config(cfg).to(device)
-
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=cfg.train.lr,
-        weight_decay=cfg.train.weight_decay,
-        betas=(0.9, 0.999),
-    )
-    scheduler = WarmupCosineScheduler(
-        optimizer=optimizer,
-        base_lr=cfg.train.lr,
-        min_lr=cfg.train.min_lr,
-        total_epochs=cfg.train.epochs,
-        warmup_epochs=cfg.train.warmup_epochs,
-    )
-    scaler = torch.amp.GradScaler("cuda", enabled=(cfg.train.amp and device.type == "cuda"))
-
-    fixed_seq_dir = build_fixed_mini_infer_sequence(cfg, split="val")
-    if fixed_seq_dir is not None:
-        print(f"[Mini Infer Sequence] {fixed_seq_dir}")
-    else:
-        print("[Mini Infer Sequence] not found")
-
-    history = {
-        "train_loss": [],
-        "train_iou": [],
-        "train_score": [],
-        "train_alpha": [],
-        "train_final_confidence": [],
-        "train_state_norm": [],
-        "val_loss": [],
-        "val_iou": [],
-        "val_score": [],
-        "val_alpha": [],
-        "val_final_confidence": [],
-        "val_state_norm": [],
-        "online_val_mean_iou": [],
-        "online_val_drift_rate": [],
-        "online_val_success_rate": [],
-        "mini_infer_mean_iou": [],
-        "mini_infer_last_iou": [],
-        "mini_infer_avg_score": [],
-        "mini_infer_avg_final_confidence": [],
-        "mini_infer_rejects": [],
-        "mini_infer_max_reject_streak": [],
-        "lr": [],
-    }
-
-    best_val_iou = -1.0
-    best_online_mean_iou = -1.0
-    best_mini_infer_mean_iou = -1.0
-    global_start_time = time.time()
-
-    for epoch in range(1, cfg.train.epochs + 1):
-        print("\n" + "=" * 120)
-        print(f"[Epoch {epoch:03d}/{cfg.train.epochs:03d}] START")
-        print("=" * 120)
-
-        epoch_start = time.time()
-
-        train_stats = train_one_epoch(
-            model=model,
-            criterion=criterion,
-            optimizer=optimizer,
-            scaler=scaler,
-            loader=train_loader,
-            device=device,
-            cfg=cfg,
-            epoch=epoch,
-            total_epochs=cfg.train.epochs,
-            epoch_start_time=epoch_start,
-            preview_dir=vis_dir,
-            fixed_seq_dir=fixed_seq_dir,
-            mini_infer_dir=mini_infer_dir,
-        )
-
-        val_stats = validate_one_epoch(
-            model=model,
-            criterion=criterion,
-            loader=val_loader,
-            device=device,
-            cfg=cfg,
-            epoch=epoch,
-            total_epochs=cfg.train.epochs,
-            preview_dir=vis_dir,
-        )
-
-        online_val_stats = {
-            "mean_iou": 0.0,
-            "drift_rate": 0.0,
-            "success_rate": 0.0,
-            "num_sequences": 0,
-        }
-        if bool(getattr(cfg.train, "use_online_validation", True)):
-            online_val_stats = validate_online_style(
-                model=model,
-                loader=val_loader,
-                device=device,
-                cfg=cfg,
-                epoch=epoch,
-            )
-
-        mini_infer_stats = {
-            "sequence_dir": "",
-            "num_frames": 0,
-            "mean_iou": 0.0,
-            "last_iou": 0.0,
-            "avg_score": 0.0,
-            "avg_final_confidence": 0.0,
-            "num_rejects": 0,
-            "max_reject_streak": 0,
-            "final_reason": "",
-        }
-        if fixed_seq_dir is not None:
-            mini_seq_save_dir = os.path.join(mini_infer_dir, f"epoch_{epoch:03d}")
-            mini_infer_stats = run_fixed_mini_infer(
-                model=model,
-                cfg=cfg,
-                device=device,
-                seq_dir=fixed_seq_dir,
-                save_dir=mini_seq_save_dir if bool(getattr(cfg.train, "mini_infer_visualize", False)) else None,
-                max_frames=int(getattr(cfg.train, "mini_infer_max_frames", 7)),
-            ) or mini_infer_stats
-
-        scheduler.step()
-
-        epoch_time = time.time() - epoch_start
-        total_elapsed = time.time() - global_start_time
-        remaining = (total_elapsed / epoch) * (cfg.train.epochs - epoch)
-
-        history["train_loss"].append(train_stats["loss"])
-        history["train_iou"].append(train_stats["iou"])
-        history["train_score"].append(train_stats["score"])
-        history["train_alpha"].append(train_stats["alpha"])
-        history["train_final_confidence"].append(train_stats["final_confidence"])
-        history["train_state_norm"].append(train_stats["state_norm"])
-
-        history["val_loss"].append(val_stats["loss"])
-        history["val_iou"].append(val_stats["iou"])
-        history["val_score"].append(val_stats["score"])
-        history["val_alpha"].append(val_stats["alpha"])
-        history["val_final_confidence"].append(val_stats["final_confidence"])
-        history["val_state_norm"].append(val_stats["state_norm"])
-
-        history["online_val_mean_iou"].append(online_val_stats["mean_iou"])
-        history["online_val_drift_rate"].append(online_val_stats["drift_rate"])
-        history["online_val_success_rate"].append(online_val_stats["success_rate"])
-
-        history["mini_infer_mean_iou"].append(mini_infer_stats["mean_iou"])
-        history["mini_infer_last_iou"].append(mini_infer_stats["last_iou"])
-        history["mini_infer_avg_score"].append(mini_infer_stats["avg_score"])
-        history["mini_infer_avg_final_confidence"].append(mini_infer_stats["avg_final_confidence"])
-        history["mini_infer_rejects"].append(float(mini_infer_stats["num_rejects"]))
-        history["mini_infer_max_reject_streak"].append(float(mini_infer_stats["max_reject_streak"]))
-
-        history["lr"].append(float(optimizer.param_groups[0]["lr"]))
-
-        save_history_json(history, os.path.join(exp_dir, "history.json"))
-        save_training_curves(history, curve_dir)
-
-        print("-" * 120)
-        print(
-            f"[Epoch {epoch:03d}/{cfg.train.epochs:03d}] "
-            f"Time {format_time(epoch_time)} | "
-            f"Total Elapsed {format_time(total_elapsed)} | "
-            f"Remaining {format_time(remaining)}"
-        )
-        print(
-            f"[Train] Loss {train_stats['loss']:.4f} | "
-            f"IoU {train_stats['iou']:.4f} | "
-            f"ScoreRaw {train_stats['score']:.4f} | "
-            f"Alpha {train_stats['alpha']:.4f} | "
-            f"FinalConf {train_stats['final_confidence']:.4f} | "
-            f"StateNorm {train_stats['state_norm']:.4f}"
-        )
-        print(
-            f"[Valid] Loss {val_stats['loss']:.4f} | "
-            f"IoU {val_stats['iou']:.4f} | "
-            f"ScoreRaw {val_stats['score']:.4f} | "
-            f"Alpha {val_stats['alpha']:.4f} | "
-            f"FinalConf {val_stats['final_confidence']:.4f} | "
-            f"StateNorm {val_stats['state_norm']:.4f}"
-        )
-        print(
-            f"[Online Val] MeanIoU {online_val_stats['mean_iou']:.4f} | "
-            f"DriftRate {online_val_stats['drift_rate']:.4f} | "
-            f"NoResetSuccess {online_val_stats['success_rate']:.4f} | "
-            f"Seqs {online_val_stats['num_sequences']}"
-        )
-        print(
-            f"[Mini Infer] MeanIoU {mini_infer_stats['mean_iou']:.4f} | "
-            f"LastIoU {mini_infer_stats['last_iou']:.4f} | "
-            f"ScoreRaw {mini_infer_stats['avg_score']:.4f} | "
-            f"FinalConf {mini_infer_stats['avg_final_confidence']:.4f} | "
-            f"Rejects {mini_infer_stats['num_rejects']} | "
-            f"MaxRejectStreak {mini_infer_stats['max_reject_streak']} | "
-            f"Frames {mini_infer_stats['num_frames']}"
-        )
-        print(f"[LR] {optimizer.param_groups[0]['lr']:.6e}")
-        print("-" * 120)
-
-        latest_path = os.path.join(ckpt_dir, "latest.pth")
-        save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, latest_path)
-
-        epoch_path = os.path.join(
-            ckpt_dir,
-            f"epoch_{epoch:03d}_valIoU_{val_stats['iou']:.4f}_valLoss_{val_stats['loss']:.4f}.pth",
-        )
-        save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, epoch_path)
-
-        if val_stats["iou"] > best_val_iou:
-            best_val_iou = val_stats["iou"]
-            save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "best.pth"))
-
-        if online_val_stats["mean_iou"] > best_online_mean_iou:
-            best_online_mean_iou = online_val_stats["mean_iou"]
-            save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "best_online.pth"))
-
-        if mini_infer_stats["mean_iou"] > best_mini_infer_mean_iou:
-            best_mini_infer_mean_iou = mini_infer_stats["mean_iou"]
-            save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "best_mini_infer.pth"))
-
-    print("\nTraining completed.")
-    print(f"Best batch validation IoU: {best_val_iou:.4f}")
-    print(f"Best online validation Mean IoU: {best_online_mean_iou:.4f}")
-    print(f"Best mini infer Mean IoU: {best_mini_infer_mean_iou:.4f}")
-
-
-if __name__ == "__main__":
-    main() """
-
-# ver2 | 학습 후반에 GT 도움을 끊고, 실제 infer처럼 버티는 능력을 학습시키는 것에 더 집중하는 방식으로 수정.
-# GT 도움을 끊는 시점을 epoch 20%로 고정하고, 이후에는 GT 도움 없이도 모델이 버티도록 학습시키는 방식.
-# 또한, GT 도움을 끊은 이후에는 모델이 예측한 박스를 기반으로 다음 프레임을 처리하도록 변경. 이를 통해 모델이 실제 추적 상황에서의 어려움을 더 잘 학습할 수 있도록 함.
 from __future__ import annotations
 
 import argparse
 import json
 import math
 import os
+import random
 import sys
 import time
-import random
-from typing import Dict, List, Optional, Tuple, Any
+import warnings
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
+from PIL.Image import DecompressionBombWarning
 from torch.utils.data import DataLoader
 
 ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -1573,7 +24,11 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from configs.default import get_config
-from datasets.tracking_dataset import GOT10KTrackingDataset
+from datasets.tracking_dataset import (
+    GOT10KTrackingDataset,
+    build_default_bbox_pair_transform,
+    clip_box_xywh,
+)
 from losses.tracking_loss import build_tracking_loss_from_config
 from models.smtrack_sair import build_smtrack_sair_from_config
 from tools.tracking_step import (
@@ -1581,11 +36,14 @@ from tools.tracking_step import (
     preprocess_crop_to_model_tensor,
     sample_target,
     tracking_step,
-    box_xywh_to_image_cxcywh_norm,
     get_tracking_policy_params,
     xywh_to_xyxy_np,
 )
-from utils.bbox_ops import box_cxcywh_to_xyxy, box_xywh_to_xyxy, matched_box_iou
+from utils.bbox_ops import (
+    box_cxcywh_to_xyxy,
+    box_xywh_to_xyxy,
+    matched_box_iou,
+)
 from utils.misc import (
     AverageMeter,
     compute_eta,
@@ -1597,6 +55,10 @@ from utils.misc import (
 
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 
+
+# =========================================================
+# Args / basic utils
+# =========================================================
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -1648,42 +110,12 @@ def draw_boxes_on_search_image(
     img_pil.save(save_path)
 
 
-def draw_frame_result(
-    image: Image.Image,
-    pred_box_xywh: np.ndarray,
-    gt_box_xywh: Optional[np.ndarray],
-    frame_id: int,
-    score_raw: float,
-    final_conf: float,
-    save_path: str,
-    update_alpha: float,
-    reason: str,
-) -> None:
-    image = ensure_pil_rgb(image)
-    draw = ImageDraw.Draw(image)
-
-    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
-    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
-
-    if gt_box_xywh is not None:
-        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
-        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
-
-        pred_t = torch.tensor(pred_box_xywh, dtype=torch.float32).unsqueeze(0)
-        gt_t = torch.tensor(gt_box_xywh, dtype=torch.float32).unsqueeze(0)
-        iou = matched_box_iou(box_xywh_to_xyxy(pred_t), box_xywh_to_xyxy(gt_t))[0].item()
-        text = (
-            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
-            f"IoU={iou:.3f} | alpha={update_alpha:.3f} | {reason}"
-        )
-    else:
-        text = (
-            f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
-            f"alpha={update_alpha:.3f} | {reason}"
-        )
-
-    draw.text((5, 5), text, fill=(255, 255, 0))
-    image.save(save_path)
+def safe_open_rgb_image(path: str) -> Image.Image:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DecompressionBombWarning)
+        img = Image.open(path)
+        img.load()
+    return ensure_pil_rgb(img.convert("RGB"))
 
 
 def list_image_files(seq_dir: str) -> List[str]:
@@ -1695,12 +127,7 @@ def list_image_files(seq_dir: str) -> List[str]:
 
 
 def list_sequence_dirs(split_dir: str) -> List[str]:
-    return sorted(
-        [
-            d for d in os.listdir(split_dir)
-            if os.path.isdir(os.path.join(split_dir, d))
-        ]
-    )
+    return sorted([d for d in os.listdir(split_dir) if os.path.isdir(os.path.join(split_dir, d))])
 
 
 def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
@@ -1725,12 +152,9 @@ def load_gt_boxes(gt_path: str) -> Optional[np.ndarray]:
     return np.array(boxes, dtype=np.float32)
 
 
-def compute_iou_xywh_np(box1: np.ndarray, box2: np.ndarray) -> float:
-    b1 = torch.tensor(box1, dtype=torch.float32).unsqueeze(0)
-    b2 = torch.tensor(box2, dtype=torch.float32).unsqueeze(0)
-    iou = matched_box_iou(box_xywh_to_xyxy(b1), box_xywh_to_xyxy(b2))[0].item()
-    return float(iou)
-
+# =========================================================
+# Metrics / quality targets
+# =========================================================
 
 def compute_batch_iou(pred_boxes: torch.Tensor, target_boxes: torch.Tensor) -> torch.Tensor:
     pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
@@ -1738,16 +162,11 @@ def compute_batch_iou(pred_boxes: torch.Tensor, target_boxes: torch.Tensor) -> t
     return matched_box_iou(pred_xyxy, target_xyxy).clamp(0.0, 1.0)
 
 
-def build_quality_targets(
-    pred_boxes: torch.Tensor,
-    target_boxes: torch.Tensor,
-    valid_mask: torch.Tensor,
-) -> torch.Tensor:
-    with torch.no_grad():
-        iou = compute_batch_iou(pred_boxes.detach(), target_boxes.detach())
-        valid = valid_mask.float().view(-1)
-        quality = (iou * valid).unsqueeze(-1)
-    return quality
+def compute_iou_xywh_np(box1: np.ndarray, box2: np.ndarray) -> float:
+    b1 = torch.tensor(box1, dtype=torch.float32).unsqueeze(0)
+    b2 = torch.tensor(box2, dtype=torch.float32).unsqueeze(0)
+    iou = matched_box_iou(box_xywh_to_xyxy(b1), box_xywh_to_xyxy(b2))[0].item()
+    return float(iou)
 
 
 def build_quality_targets_advanced(
@@ -1769,10 +188,6 @@ def build_quality_targets_advanced(
         raw_iou_image = compute_iou_xywh_np(raw_pred_box_xywh, gt_box_xywh)
 
         penalty = 1.0
-
-        # --------------------------------------------------
-        # 1) image-space IoU penalty (가장 강하게)
-        # --------------------------------------------------
         if raw_iou_image < 0.10:
             penalty *= 0.00
         elif raw_iou_image < 0.20:
@@ -1786,9 +201,6 @@ def build_quality_targets_advanced(
         elif raw_iou_image < 0.70:
             penalty *= 0.80
 
-        # --------------------------------------------------
-        # 2) center shift penalty
-        # --------------------------------------------------
         shift_ratio = center_shift / max(allowed_shift, 1e-6)
         if shift_ratio > 1.00:
             penalty *= 0.05
@@ -1799,9 +211,6 @@ def build_quality_targets_advanced(
         elif shift_ratio > 0.65:
             penalty *= 0.65
 
-        # --------------------------------------------------
-        # 3) scale change penalty
-        # --------------------------------------------------
         scale_ratio = scale_change / max(max_scale_change, 1e-6)
         if scale_ratio > 1.00:
             penalty *= 0.05
@@ -1812,28 +221,35 @@ def build_quality_targets_advanced(
         elif scale_ratio > 0.65:
             penalty *= 0.70
 
-        # --------------------------------------------------
-        # 4) edge sticky penalty
-        # --------------------------------------------------
         if edge_name != "":
             penalty *= 0.35
 
-        # --------------------------------------------------
-        # 5) very bad geometry 추가 억제
-        # --------------------------------------------------
         if raw_iou_image < 0.20 and shift_ratio > 0.90:
             penalty *= 0.10
-
         if raw_iou_image < 0.20 and scale_ratio > 0.90:
             penalty *= 0.10
 
-        # numerical safety
         penalty = float(np.clip(penalty, 0.0, 1.0))
-
-        quality = (iou_crop * valid * penalty).unsqueeze(-1)
-        quality = quality.clamp(0.0, 1.0)
-
+        quality = (iou_crop * valid * penalty).unsqueeze(-1).clamp(0.0, 1.0)
         return quality, float(raw_iou_image), float(penalty)
+
+
+def integrate_pair_target_score(
+    base_target_scores: torch.Tensor,
+    pair_target_score: torch.Tensor,
+    valid_mask: torch.Tensor,
+    blend_weight: float = 0.40,
+    floor_scale: float = 0.40,
+) -> torch.Tensor:
+    with torch.no_grad():
+        valid = valid_mask.float().view(-1, 1)
+        pair_score = pair_target_score.float().view(1, 1).clamp(0.0, 1.0)
+
+        pair_floor = (floor_scale * pair_score) * valid
+        mixed = (1.0 - blend_weight) * base_target_scores + blend_weight * pair_score * valid
+        out = torch.maximum(mixed, pair_floor)
+        out = out * valid
+        return out.clamp(0.0, 1.0)
 
 
 def build_recovery_quality_targets(
@@ -1844,25 +260,12 @@ def build_recovery_quality_targets(
     reject_like: bool,
     suspicious_like: bool,
 ) -> torch.Tensor:
-    """
-    Recovery head target quality
-
-    목표:
-    - recovery 상황에서는 main head보다 조금 더 적극적으로 GT 쪽으로 끌어당김
-    - 하지만 IoU가 낮은 recovery candidate에 높은 score를 주지는 않음
-    """
     with torch.no_grad():
         iou_recovery = compute_batch_iou(recovery_boxes.detach(), target_boxes.detach())
         valid = valid_mask.float().view(-1)
 
         target = (iou_recovery * valid).unsqueeze(-1)
 
-        # --------------------------------------------------
-        # 기본적으로는 recovery IoU 기반
-        # --------------------------------------------------
-
-        # reject/suspicious 상황에서는 recovery head를 더 적극적으로 쓰도록
-        # base target보다 조금 높게 보정하되, 과도하게 높이지 않음
         if reject_like:
             boosted = torch.maximum(target, base_target_scores * 1.15)
         elif suspicious_like:
@@ -1870,9 +273,6 @@ def build_recovery_quality_targets(
         else:
             boosted = torch.maximum(target, base_target_scores)
 
-        # --------------------------------------------------
-        # 하지만 recovery IoU가 너무 낮으면 강하게 제한
-        # --------------------------------------------------
         low_mask_1 = (iou_recovery < 0.10).unsqueeze(-1)
         low_mask_2 = ((iou_recovery >= 0.10) & (iou_recovery < 0.20)).unsqueeze(-1)
         low_mask_3 = ((iou_recovery >= 0.20) & (iou_recovery < 0.35)).unsqueeze(-1)
@@ -1881,120 +281,64 @@ def build_recovery_quality_targets(
         boosted = torch.where(low_mask_2, boosted * 0.20, boosted)
         boosted = torch.where(low_mask_3, boosted * 0.50, boosted)
 
-        # valid mask 적용
         boosted = boosted * valid.unsqueeze(-1)
-
         return boosted.clamp(0.0, 1.0)
 
 
-def compute_temporal_smoothness_loss(
-    pred_box_seq: torch.Tensor,
-    valid_seq: Optional[torch.Tensor],
-    center_weight: float = 1.0,
-    size_weight: float = 0.25,
-) -> torch.Tensor:
-    if pred_box_seq.size(1) <= 1:
-        return pred_box_seq.new_zeros(())
-
-    centers = pred_box_seq[..., :2]
-    sizes = pred_box_seq[..., 2:]
-
-    center_diff = (centers[:, 1:] - centers[:, :-1]).abs().sum(dim=-1)
-    size_diff = (sizes[:, 1:] - sizes[:, :-1]).abs().sum(dim=-1)
-
-    loss = center_weight * center_diff + size_weight * size_diff
-    if valid_seq is not None:
-        if valid_seq.ndim == 3:
-            valid_seq = valid_seq.squeeze(-1)
-        valid_pair = valid_seq[:, 1:] * valid_seq[:, :-1]
-        denom = valid_pair.sum().clamp_min(1.0)
-        return (loss * valid_pair).sum() / denom
-    return loss.mean()
-
+# =========================================================
+# Teacher forcing / template update
+# =========================================================
 
 def get_teacher_force_prob_for_epoch(cfg, epoch: int) -> float:
     if not bool(getattr(cfg.train, "use_teacher_force_schedule", True)):
-        return float(getattr(cfg.train, "teacher_force_prob", 0.2))
+        return float(getattr(cfg.train, "teacher_force_prob", 0.20))
 
-    p_start = float(getattr(cfg.train, "teacher_force_prob_start", 0.30))
-    p_mid = float(getattr(cfg.train, "teacher_force_prob_mid", 0.10))
-    p_end = float(getattr(cfg.train, "teacher_force_prob_end", 0.00))
-    mid_epoch = int(getattr(cfg.train, "teacher_force_mid_epoch", 20))
-    end_epoch = int(getattr(cfg.train, "teacher_force_end_epoch", 35))
+    p1 = float(getattr(cfg.train, "teacher_force_prob_start", 0.25))
+    p2 = float(getattr(cfg.train, "teacher_force_prob_mid", 0.10))
+    p3 = float(getattr(cfg.train, "teacher_force_prob_end", 0.02))
 
-    if epoch <= mid_epoch:
-        return p_start
-    if epoch <= end_epoch:
-        return p_mid
-    return p_end
+    e1 = int(getattr(cfg.train, "teacher_force_mid_epoch", 10))
+    e2 = int(getattr(cfg.train, "teacher_force_end_epoch", 25))
 
-
-def build_temporal_weights(seq_len: int, cfg, device: torch.device) -> torch.Tensor:
-    raw = tuple(getattr(cfg.train, "temporal_loss_weights", (0.10, 0.15, 0.20, 0.25, 0.30)))
-    if len(raw) == seq_len:
-        w = torch.tensor(raw, device=device, dtype=torch.float32)
-        return w / w.sum().clamp_min(1e-6)
-    w = torch.ones(seq_len, device=device, dtype=torch.float32)
-    return w / w.sum().clamp_min(1e-6)
+    if epoch <= e1:
+        return p1
+    if epoch <= e2:
+        return p2
+    return p3
 
 
-def stabilize_state_list(h_prev_list, cfg):
-    if h_prev_list is None:
-        return None
-    if not bool(getattr(cfg.train, "use_state_stability", True)):
-        return h_prev_list
+def should_update_template_train(
+    cfg,
+    epoch: int,
+    step_result,
+    pred_score: float,
+    reject_streak: int,
+    accept_streak: int,
+    step_index: int,
+) -> bool:
+    warmup_epoch = int(getattr(cfg.train, "template_update_warmup_epoch", 3))
+    min_accept_streak = int(getattr(cfg.train, "train_template_update_min_accept_streak", 2))
+    score_thr = float(getattr(cfg.train, "train_template_update_score_threshold", 0.25))
+    interval = int(getattr(cfg.train, "train_template_update_interval", getattr(cfg.test, "template_update_interval", 5)))
 
-    clip_value = float(getattr(cfg.train, "state_clip_value", 10.0))
-    norm_clip_value = float(getattr(cfg.train, "state_norm_clip_value", 200.0))
-    eps = float(getattr(cfg.train, "state_stability_eps", 1e-6))
-
-    def _stabilize(x: torch.Tensor) -> torch.Tensor:
-        x = torch.clamp(x, min=-clip_value, max=clip_value)
-        flat = x.flatten(start_dim=1)
-        norms = torch.norm(flat, dim=1, keepdim=True).clamp_min(eps)
-        scale = torch.clamp(norm_clip_value / norms, max=1.0)
-        return (flat * scale).view_as(x)
-
-    if isinstance(h_prev_list, (list, tuple)):
-        out = []
-        for x in h_prev_list:
-            if torch.is_tensor(x):
-                if not torch.isfinite(x).all():
-                    return None
-                out.append(_stabilize(x))
-            else:
-                out.append(x)
-        return out
-
-    if torch.is_tensor(h_prev_list):
-        if not torch.isfinite(h_prev_list).all():
-            return None
-        return _stabilize(h_prev_list)
-
-    return h_prev_list
+    if epoch < warmup_epoch:
+        return False
+    if interval <= 0 or ((step_index + 1) % interval) != 0:
+        return False
+    if reject_streak != 0:
+        return False
+    if accept_streak < min_accept_streak:
+        return False
+    if getattr(step_result, "hard_reject", False) or getattr(step_result, "suspicious", False):
+        return False
+    if pred_score < score_thr:
+        return False
+    return True
 
 
-def compute_state_norm(h_prev_list) -> float:
-    if h_prev_list is None:
-        return 0.0
-    vals = []
-    if isinstance(h_prev_list, (list, tuple)):
-        for x in h_prev_list:
-            if torch.is_tensor(x):
-                vals.append(x.detach().float().norm().item())
-    elif torch.is_tensor(h_prev_list):
-        vals.append(h_prev_list.detach().float().norm().item())
-    return float(sum(vals) / max(len(vals), 1)) if len(vals) > 0 else 0.0
-
-
-def maybe_reset_state_list(h_prev_list, cfg):
-    if h_prev_list is None:
-        return None
-    thr = float(getattr(cfg.train, "state_reset_threshold", 1000.0))
-    if compute_state_norm(h_prev_list) > thr:
-        return None
-    return h_prev_list
-
+# =========================================================
+# Template memory / path helpers
+# =========================================================
 
 def template_tensor_to_memory_list(template: torch.Tensor) -> List[torch.Tensor]:
     if template.dim() == 3:
@@ -2035,6 +379,10 @@ def split_paths(path_blob: Any) -> List[str]:
     raise TypeError(f"Unsupported path blob type: {type(path_blob)}")
 
 
+# =========================================================
+# Crop safety
+# =========================================================
+
 def build_target_box_norm_in_crop(gt_box_xywh: np.ndarray, crop_info: Dict[str, float]) -> np.ndarray:
     crop_x1 = crop_info["crop_x1"]
     crop_y1 = crop_info["crop_y1"]
@@ -2054,24 +402,335 @@ def build_target_box_norm_in_crop(gt_box_xywh: np.ndarray, crop_info: Dict[str, 
     )
 
 
-def final_box_aux_loss(
-    final_box_xywh: np.ndarray,
+def sanitize_box_for_train_crop(
+    current_box_xywh: np.ndarray,
     gt_box_xywh: np.ndarray,
     img_w: int,
     img_h: int,
+    cfg,
+) -> np.ndarray:
+    min_box = float(getattr(cfg.data, "min_box_size", 2.0))
+    max_box_ratio = float(getattr(cfg.train, "train_crop_max_box_ratio", 0.60))
+    max_area_ratio = float(getattr(cfg.train, "train_crop_max_area_ratio", 0.30))
+    max_aspect_ratio = float(getattr(cfg.train, "train_crop_max_aspect_ratio", 6.0))
+    center_out_margin_ratio = float(getattr(cfg.train, "train_crop_center_out_margin_ratio", 0.25))
+
+    gt_box = clip_box_xywh(gt_box_xywh.astype(np.float32), img_w, img_h, min_size=min_box)
+
+    box = np.array(current_box_xywh, dtype=np.float32).copy()
+    if box.shape[0] != 4 or not np.isfinite(box).all():
+        return gt_box
+
+    box = clip_box_xywh(box, img_w, img_h, min_size=min_box)
+    x, y, w, h = box.tolist()
+
+    if w <= 0 or h <= 0:
+        return gt_box
+
+    if w > img_w * max_box_ratio or h > img_h * max_box_ratio:
+        return gt_box
+
+    if (w * h) > (img_w * img_h * max_area_ratio):
+        return gt_box
+
+    aspect = max(w / max(h, 1e-6), h / max(w, 1e-6))
+    if aspect > max_aspect_ratio:
+        return gt_box
+
+    cx = x + 0.5 * w
+    cy = y + 0.5 * h
+    margin_x = img_w * center_out_margin_ratio
+    margin_y = img_h * center_out_margin_ratio
+    if cx < -margin_x or cx > img_w + margin_x or cy < -margin_y or cy > img_h + margin_y:
+        return gt_box
+
+    return box
+
+
+def pred_box_norm_to_image_xywh(
+    pred_box_norm: np.ndarray,
+    crop_info: Dict[str, float],
+    img_w: int,
+    img_h: int,
+    min_box_size: float = 2.0,
+) -> np.ndarray:
+    cx, cy, w, h = pred_box_norm.astype(np.float32)
+
+    crop_x1 = float(crop_info["crop_x1"])
+    crop_y1 = float(crop_info["crop_y1"])
+    crop_size = max(float(crop_info["crop_size"]), 1e-6)
+
+    pred_cx = crop_x1 + cx * crop_size
+    pred_cy = crop_y1 + cy * crop_size
+    pred_w = w * crop_size
+    pred_h = h * crop_size
+
+    box = np.array(
+        [pred_cx - 0.5 * pred_w, pred_cy - 0.5 * pred_h, pred_w, pred_h],
+        dtype=np.float32,
+    )
+    return clip_box_xywh(box, img_w, img_h, min_size=min_box_size)
+
+
+def crop_search_and_target_for_train(
+    img: Image.Image,
+    crop_box_xywh: np.ndarray,
+    gt_box_xywh: np.ndarray,
+    cfg,
     device: torch.device,
-) -> torch.Tensor:
-    pred = torch.tensor(
-        box_xywh_to_image_cxcywh_norm(final_box_xywh, img_w, img_h),
-        dtype=torch.float32,
+):
+    mean = tuple(cfg.data.mean)
+    std = tuple(cfg.data.std)
+
+    search_factor = float(getattr(cfg.test, "search_factor", cfg.data.search_factor))
+
+    search_crop, _, crop_info = sample_target(
+        img,
+        crop_box_xywh,
+        search_area_factor=search_factor,
+        output_size=cfg.model.search_size,
+    )
+
+    search_tensor = preprocess_crop_to_model_tensor(
+        search_crop,
+        mean,
+        std,
         device=device,
-    ).unsqueeze(0)
-    tgt = torch.tensor(
-        box_xywh_to_image_cxcywh_norm(gt_box_xywh, img_w, img_h),
-        dtype=torch.float32,
-        device=device,
-    ).unsqueeze(0)
-    return F.smooth_l1_loss(pred, tgt)
+    )
+
+    target_box_norm_np = build_target_box_norm_in_crop(gt_box_xywh, crop_info)
+    target_boxes_t = torch.from_numpy(target_box_norm_np).unsqueeze(0).to(device=device, dtype=torch.float32)
+
+    return search_tensor, target_boxes_t, crop_info
+
+
+# =========================================================
+# Module probe
+# =========================================================
+
+def normalize_map_tensor(x: torch.Tensor) -> torch.Tensor:
+    x = x.float()
+    x = x - x.min()
+    x = x / x.max().clamp(min=1e-6)
+    return x
+
+
+def tensor_hw_to_overlay(
+    search_tensor: torch.Tensor,
+    heatmap_2d: torch.Tensor,
+    mean: Tuple[float, float, float],
+    std: Tuple[float, float, float],
+    out_size: int,
+    alpha: float = 0.45,
+) -> np.ndarray:
+    search_vis = denormalize_image_tensor(search_tensor, mean, std)
+    search_np = search_vis.detach().cpu().permute(1, 2, 0).numpy()
+
+    heat_up = F.interpolate(
+        heatmap_2d.unsqueeze(0).unsqueeze(0),
+        size=(out_size, out_size),
+        mode="bilinear",
+        align_corners=False,
+    ).squeeze(0).squeeze(0)
+
+    heat_up = normalize_map_tensor(heat_up).detach().cpu().numpy()
+    cmap = plt.get_cmap("jet")
+    heat_rgb = cmap(heat_up)[..., :3]
+    overlay = (1.0 - alpha) * search_np + alpha * heat_rgb
+    return np.clip(overlay, 0.0, 1.0)
+
+
+def save_overlay_with_box(
+    np_img: np.ndarray,
+    gt_box_norm: torch.Tensor,
+    save_path: str,
+    title: str,
+) -> None:
+    pil = Image.fromarray((np_img * 255).astype(np.uint8))
+    draw = ImageDraw.Draw(pil)
+
+    size = pil.size[0]
+    gt_xyxy = (box_cxcywh_to_xyxy(gt_box_norm.unsqueeze(0)).squeeze(0) * size).detach().cpu()
+    draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
+    draw.text((6, 6), title, fill=(255, 255, 255))
+    pil.save(save_path)
+
+
+def score_inside_outside_from_box_norm(
+    score_map_2d: np.ndarray,
+    gt_box_norm: np.ndarray,
+) -> Tuple[float, float]:
+    h, w = score_map_2d.shape
+    cx, cy, bw, bh = gt_box_norm.astype(np.float32)
+
+    x1 = (cx - 0.5 * bw) * w
+    y1 = (cy - 0.5 * bh) * h
+    x2 = (cx + 0.5 * bw) * w
+    y2 = (cy + 0.5 * bh) * h
+
+    yy, xx = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    inside = (xx >= x1) & (xx <= x2) & (yy >= y1) & (yy <= y2)
+    outside = ~inside
+
+    inside_score = float(score_map_2d[inside].mean()) if inside.any() else 0.0
+    outside_score = float(score_map_2d[outside].mean()) if outside.any() else 0.0
+    return inside_score, outside_score
+
+
+@torch.no_grad()
+def save_module_probe_visualization(
+    model,
+    cfg,
+    device: torch.device,
+    template_input: torch.Tensor,
+    search_tensor: torch.Tensor,
+    gt_box_norm: torch.Tensor,
+    save_dir: str,
+    prefix: str,
+) -> None:
+    ensure_dir(save_dir)
+
+    template_input = template_input.to(device)
+    search_input = search_tensor.unsqueeze(0).to(device)
+    gt_box_norm = gt_box_norm.to(device)
+
+    was_training = model.training
+    model.eval()
+
+    outputs = model(
+        template=template_input,
+        search=search_input,
+        h_prev_list=None,
+        return_aux=True,
+    )
+
+    if was_training:
+        model.train()
+
+    search_grid = outputs.get("search_grid", None)
+    if search_grid is None:
+        return
+
+    gh, gw = search_grid
+    out_size = search_tensor.shape[-1]
+
+    tgsn_aux = outputs.get("tgsn_aux", {})
+    backbone_aux = outputs.get("backbone_aux", {})
+    air_aux = outputs.get("air_aux", {})
+
+    x_tokens = outputs.get("search_tokens", None)
+    tgsn_out = outputs.get("tgsn_out", None)
+    backbone_out = outputs.get("backbone_out", None)
+    air_out = outputs.get("air_out", None)
+    z_tokens = outputs.get("template_tokens", None)
+
+    if x_tokens is None or tgsn_out is None or backbone_out is None or air_out is None or z_tokens is None:
+        return
+
+    template_proto = F.normalize(z_tokens.mean(dim=1), dim=-1)
+
+    def cosine_targetness(tokens: torch.Tensor) -> torch.Tensor:
+        x = F.normalize(tokens, dim=-1)
+        sim = (x * template_proto.unsqueeze(1)).sum(dim=-1)
+        return sim.squeeze(0).view(gh, gw)
+
+    def delta_map(cur: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+        d = (cur - prev).norm(dim=-1)
+        return d.squeeze(0).view(gh, gw)
+
+    def scalar_token_map(v: torch.Tensor) -> torch.Tensor:
+        if v.dim() != 3:
+            raise ValueError(f"Expected [B,N,*], got {list(v.shape)}")
+        if v.shape[-1] == 1:
+            return v.squeeze(0).squeeze(-1).view(gh, gw)
+        return v.mean(dim=-1).squeeze(0).view(gh, gw)
+
+    if isinstance(tgsn_aux, dict) and "similarity" in tgsn_aux:
+        tgsn_target_map = scalar_token_map(tgsn_aux["similarity"])
+    else:
+        tgsn_target_map = cosine_targetness(tgsn_out)
+
+    if isinstance(backbone_aux, dict) and "final_target_prior" in backbone_aux and backbone_aux["final_target_prior"] is not None:
+        backbone_target_prior_map = scalar_token_map(backbone_aux["final_target_prior"])
+    else:
+        backbone_target_prior_map = cosine_targetness(backbone_out)
+
+    backbone_output_target_map = cosine_targetness(backbone_out)
+    air_target_map = cosine_targetness(air_out)
+
+    tgsn_delta_map = delta_map(tgsn_out, x_tokens)
+    backbone_delta_map = delta_map(backbone_out, tgsn_out)
+    air_delta_map = delta_map(air_out, backbone_out)
+
+    if isinstance(air_aux, dict) and "recovery_gate" in air_aux:
+        air_gate_map = scalar_token_map(air_aux["recovery_gate"])
+    else:
+        air_gate_map = air_target_map.clone()
+
+    if isinstance(air_aux, dict) and "target_recovery_vector" in air_aux:
+        air_recovery_vector_map = scalar_token_map(
+            air_aux["target_recovery_vector"].norm(dim=-1, keepdim=True)
+        )
+    else:
+        air_recovery_vector_map = air_delta_map.clone()
+
+    maps = {
+        "tgsn_target": normalize_map_tensor(tgsn_target_map),
+        "backbone_target_prior": normalize_map_tensor(backbone_target_prior_map),
+        "backbone_output_target": normalize_map_tensor(backbone_output_target_map),
+        "air_target": normalize_map_tensor(air_target_map),
+        "tgsn_delta": normalize_map_tensor(tgsn_delta_map),
+        "backbone_delta": normalize_map_tensor(backbone_delta_map),
+        "air_delta": normalize_map_tensor(air_delta_map),
+        "air_gate": normalize_map_tensor(air_gate_map),
+        "air_recovery_vector": normalize_map_tensor(air_recovery_vector_map),
+    }
+
+    metrics = {}
+    gt_box_np = gt_box_norm.detach().cpu().numpy()
+
+    for name, tmap in maps.items():
+        overlay = tensor_hw_to_overlay(search_tensor, tmap, cfg.data.mean, cfg.data.std, out_size)
+        save_overlay_with_box(
+            overlay,
+            gt_box_norm.detach().cpu(),
+            os.path.join(save_dir, f"{prefix}_{name}_overlay.png"),
+            f"{name} + GT",
+        )
+
+        plt.figure(figsize=(5, 5))
+        plt.imshow(tmap.detach().cpu().numpy(), cmap="jet")
+        plt.colorbar()
+        plt.title(name)
+        plt.tight_layout()
+        plt.savefig(os.path.join(save_dir, f"{prefix}_{name}_map_16x16.png"))
+        plt.close()
+
+        inside, outside = score_inside_outside_from_box_norm(
+            tmap.detach().cpu().numpy(),
+            gt_box_np,
+        )
+        metrics[f"{name}_inside"] = inside
+        metrics[f"{name}_outside"] = outside
+        metrics[f"{name}_gap"] = inside - outside
+
+    with open(os.path.join(save_dir, f"{prefix}_module_probe_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+
+
+# =========================================================
+# Train / val rollout
+# =========================================================
+
+def parse_temporal_batch(batch: Dict[str, Any]):
+    return (
+        batch["template"],
+        batch["init_box_xywh"].float(),
+        batch["search_gt_bbox_xywh_seq"].float(),
+        batch["valid_seq"].float(),
+        batch["search_image_paths_str"],
+        batch["target_score"].float(),
+    )
 
 
 def run_one_sequence_rollout(
@@ -2082,6 +741,7 @@ def run_one_sequence_rollout(
     search_image_paths: List[str],
     gt_box_seq: torch.Tensor,
     valid_seq: torch.Tensor,
+    pair_target_score: torch.Tensor,
     cfg,
     device: torch.device,
     epoch: int,
@@ -2089,68 +749,133 @@ def run_one_sequence_rollout(
 ):
     mean = tuple(cfg.data.mean)
     std = tuple(cfg.data.std)
-    final_aux_weight = float(getattr(cfg.train, "final_box_aux_weight", 0.5))
     teacher_force_prob = get_teacher_force_prob_for_epoch(cfg, epoch)
     max_templates = int(cfg.data.num_templates)
-    keep_initial_template = bool(getattr(cfg.train, "keep_initial_template", True))
-    params = get_tracking_policy_params(cfg)
 
     template_memory = template_tensor_to_memory_list(template.detach().cpu())
     current_box_xywh = init_box_xywh.detach().cpu().numpy().astype(np.float32)
     last_good_box_xywh = current_box_xywh.copy()
     h_prev_list = None
 
-    seq_weights = build_temporal_weights(len(search_image_paths), cfg, device=device)
+    pair_target_score = pair_target_score.to(device).float().view(1)
 
-    step_losses, step_cls, step_l1, step_giou = [], [], [], []
+    step_losses = []
+    step_cls, step_l1, step_giou = [], [], []
     step_recovery_cls, step_recovery_iou = [], []
-    step_ious, step_scores, step_score_targets, step_final_aux = [], [], [], []
+    step_backbone_cls, step_backbone_score = [], []
+    step_ious, step_scores, step_score_targets = [], [], []
     step_alphas, step_final_confs = [], []
-    pred_box_seq = []
 
     final_outputs = None
     final_target_boxes = None
     final_search_tensor_for_vis = None
-    last_step_result = None
+    final_template_input_for_probe = None
 
     reject_streak = 0
     accept_streak = 0
 
-    for t, img_path in enumerate(search_image_paths):
-        h_prev_list = stabilize_state_list(maybe_reset_state_list(h_prev_list, cfg), cfg)
+    score_floor = float(getattr(cfg.train, "clamp_target_scores_min", 0.25))
+    recovery_score_floor = float(getattr(cfg.train, "clamp_recovery_target_scores_min", 0.25))
+    backbone_score_floor = float(getattr(cfg.train, "clamp_backbone_target_scores_min", score_floor))
+    min_box = float(getattr(cfg.data, "min_box_size", 2.0))
+    gt_crop_warmup_epoch = int(getattr(cfg.train, "train_gt_crop_warmup_epoch", 2))
 
-        img = ensure_pil_rgb(Image.open(img_path).convert("RGB"))
+    for t, img_path in enumerate(search_image_paths):
+        img = safe_open_rgb_image(img_path)
         img_w, img_h = img.size
         gt_box_xywh = gt_box_seq[t].detach().cpu().numpy().astype(np.float32)
+        gt_box_xywh = clip_box_xywh(gt_box_xywh, img_w, img_h, min_size=min_box)
 
         template_input_t = template_memory_to_input(template_memory).to(device)
-
-        step_result = tracking_step(
-            model=model,
-            template_input_t=template_input_t,
-            image=img,
-            current_box_xywh=current_box_xywh,
-            h_prev_list=h_prev_list,
-            cfg=cfg,
-            device=device,
-            reject_streak=reject_streak,
-            accept_streak=accept_streak,
-            last_good_box_xywh=last_good_box_xywh,
-        )
-
-        outputs = step_result.outputs
-        pred_boxes_t = outputs["pred_boxes"]
-        pred_scores_t = outputs["pred_scores"]
-        recovery_boxes_t = outputs.get("recovery_boxes", None)
-        recovery_scores_t = outputs.get("recovery_scores", None)
-
-        pred_score = step_result.pred_score
-
-        target_box_norm_np = build_target_box_norm_in_crop(gt_box_xywh, step_result.crop_info)
-        target_boxes_t = torch.from_numpy(target_box_norm_np).unsqueeze(0).to(device=device, dtype=torch.float32)
         valid_mask_t = valid_seq[t].view(1, -1).to(device)
 
-        target_scores_t, raw_iou_img, score_penalty = build_quality_targets_advanced(
+        if is_train:
+            if epoch <= gt_crop_warmup_epoch:
+                crop_box_xywh = gt_box_xywh.copy()
+            else:
+                crop_box_xywh = sanitize_box_for_train_crop(
+                    current_box_xywh=current_box_xywh,
+                    gt_box_xywh=gt_box_xywh,
+                    img_w=img_w,
+                    img_h=img_h,
+                    cfg=cfg,
+                )
+
+            search_tensor_t, target_boxes_t, crop_info = crop_search_and_target_for_train(
+                img=img,
+                crop_box_xywh=crop_box_xywh,
+                gt_box_xywh=gt_box_xywh,
+                cfg=cfg,
+                device=device,
+            )
+
+            outputs = model(
+                template=template_input_t,
+                search=search_tensor_t,
+                h_prev_list=h_prev_list,
+                return_aux=False,
+            )
+
+            pred_boxes_t = outputs["pred_boxes"]
+            pred_scores_t = outputs["pred_scores"]
+            recovery_boxes_t = outputs.get("recovery_boxes", None)
+            recovery_scores_t = outputs.get("recovery_scores", None)
+            backbone_scores_t = outputs.get("backbone_scores", None)
+
+            pred_box_norm_np = pred_boxes_t[0].detach().cpu().numpy().astype(np.float32)
+            raw_pred_box_xywh = pred_box_norm_to_image_xywh(
+                pred_box_norm=pred_box_norm_np,
+                crop_info=crop_info,
+                img_w=img_w,
+                img_h=img_h,
+                min_box_size=min_box,
+            )
+            pred_score = float(pred_scores_t[0].detach().sigmoid().item())
+
+            step_result = SimpleNamespace(
+                raw_pred_box_xywh=raw_pred_box_xywh.copy(),
+                center_shift=0.0,
+                allowed_shift=1.0,
+                scale_change=1.0,
+                max_scale_change_used=1.0,
+                edge_name="",
+                hard_reject=False,
+                suspicious=False,
+                final_box_xywh=raw_pred_box_xywh.copy(),
+                search_tensor=search_tensor_t[0].detach().cpu(),
+                h_prev_list_next=outputs.get("h_next_list", h_prev_list),
+                reject_streak_next=0,
+                accept_streak_next=accept_streak + 1,
+                update_alpha=1.0,
+                final_confidence=pred_score,
+                crop_info=crop_info,
+            )
+        else:
+            step_result = tracking_step(
+                model=model,
+                template_input_t=template_input_t,
+                image=img,
+                current_box_xywh=current_box_xywh,
+                h_prev_list=h_prev_list,
+                cfg=cfg,
+                device=device,
+                reject_streak=reject_streak,
+                accept_streak=accept_streak,
+                last_good_box_xywh=last_good_box_xywh,
+            )
+
+            outputs = step_result.outputs
+            pred_boxes_t = outputs["pred_boxes"]
+            pred_scores_t = outputs["pred_scores"]
+            recovery_boxes_t = outputs.get("recovery_boxes", None)
+            recovery_scores_t = outputs.get("recovery_scores", None)
+            backbone_scores_t = outputs.get("backbone_scores", None)
+            pred_score = float(step_result.pred_score)
+
+            target_box_norm_np = build_target_box_norm_in_crop(gt_box_xywh, step_result.crop_info)
+            target_boxes_t = torch.from_numpy(target_box_norm_np).unsqueeze(0).to(device=device, dtype=torch.float32)
+
+        base_target_scores_t, _, _ = build_quality_targets_advanced(
             pred_boxes=pred_boxes_t,
             target_boxes=target_boxes_t,
             valid_mask=valid_mask_t,
@@ -2163,8 +888,16 @@ def run_one_sequence_rollout(
             edge_name=step_result.edge_name,
         )
 
-        reject_like = bool(step_result.hard_reject)
-        suspicious_like = bool(step_result.suspicious)
+        target_scores_t = integrate_pair_target_score(
+            base_target_scores=base_target_scores_t,
+            pair_target_score=pair_target_score,
+            valid_mask=valid_mask_t,
+            blend_weight=float(getattr(cfg.train, "target_score_blend_weight", 0.40)),
+            floor_scale=float(getattr(cfg.train, "target_score_floor_scale", 0.40)),
+        )
+        target_scores_t = torch.clamp(target_scores_t, min=score_floor, max=1.0)
+
+        backbone_target_scores_t = torch.clamp(target_scores_t.clone(), min=backbone_score_floor, max=1.0)
 
         recovery_target_scores_t = None
         if recovery_boxes_t is not None and recovery_scores_t is not None:
@@ -2173,9 +906,10 @@ def run_one_sequence_rollout(
                 target_boxes=target_boxes_t,
                 valid_mask=valid_mask_t,
                 base_target_scores=target_scores_t,
-                reject_like=reject_like,
-                suspicious_like=suspicious_like,
+                reject_like=bool(step_result.hard_reject),
+                suspicious_like=bool(step_result.suspicious),
             )
+            recovery_target_scores_t = torch.clamp(recovery_target_scores_t, min=recovery_score_floor, max=1.0)
 
         raw_loss_t, loss_dict_t = criterion(
             pred_boxes=pred_boxes_t,
@@ -2186,53 +920,57 @@ def run_one_sequence_rollout(
             recovery_scores=recovery_scores_t,
             recovery_target_boxes=target_boxes_t,
             recovery_target_scores=recovery_target_scores_t,
+            backbone_scores=backbone_scores_t,
+            backbone_target_scores=backbone_target_scores_t,
             return_aux=True,
         )
 
-        aux_final_loss_t = final_box_aux_loss(
-            final_box_xywh=step_result.final_box_xywh,
-            gt_box_xywh=gt_box_xywh,
-            img_w=img_w,
-            img_h=img_h,
-            device=device,
-        )
+        if not torch.isfinite(raw_loss_t):
+            return None, None, None, None, {"skip_batch": True, "skip_reason": "nonfinite_loss"}, None, None
 
-        total_loss_t = raw_loss_t + final_aux_weight * aux_final_loss_t
-        if not torch.isfinite(total_loss_t):
-            return None, None, None, None, {"skip_batch": True, "skip_reason": "nonfinite_loss"}
-
-        step_losses.append(total_loss_t)
+        step_losses.append(raw_loss_t)
         step_cls.append(loss_dict_t["loss_cls"])
         step_l1.append(loss_dict_t["loss_l1"])
         step_giou.append(loss_dict_t["loss_giou"])
         step_recovery_cls.append(loss_dict_t.get("recovery_loss_cls", pred_boxes_t.new_zeros(())))
         step_recovery_iou.append(loss_dict_t.get("recovery_box_iou_mean", pred_boxes_t.new_zeros(())))
-        step_final_aux.append(aux_final_loss_t)
-        step_alphas.append(torch.tensor(step_result.update_alpha, device=device))
-        step_final_confs.append(torch.tensor(step_result.final_confidence, device=device))
+        step_backbone_cls.append(loss_dict_t.get("backbone_loss_cls", pred_boxes_t.new_zeros(())))
+        step_backbone_score.append(loss_dict_t.get("backbone_loss_score", pred_boxes_t.new_zeros(())))
 
         with torch.no_grad():
             step_ious.append(compute_batch_iou(pred_boxes_t.detach(), target_boxes_t.detach()).mean())
             step_scores.append(pred_scores_t.detach().sigmoid().mean())
             step_score_targets.append(target_scores_t.detach().mean())
+            step_alphas.append(torch.tensor(float(getattr(step_result, "update_alpha", 1.0)), device=device))
+            step_final_confs.append(torch.tensor(float(getattr(step_result, "final_confidence", pred_score)), device=device))
 
-        pred_box_seq.append(pred_boxes_t)
-        current_box_xywh = step_result.final_box_xywh.copy()
-        last_good_box_xywh = step_result.last_good_box_xywh_next.copy()
-        h_prev_list = step_result.h_prev_list_next
-        reject_streak = step_result.reject_streak_next
-        accept_streak = step_result.accept_streak_next
+        current_box_xywh = clip_box_xywh(
+            step_result.final_box_xywh.copy(),
+            img_w,
+            img_h,
+            min_size=min_box,
+        )
+        if not getattr(step_result, "hard_reject", False) and not getattr(step_result, "suspicious", False):
+            last_good_box_xywh = current_box_xywh.copy()
 
-        if (
-            pred_score >= params.template_update_score_threshold
-            and reject_streak == 0
-            and (not step_result.suspicious)
-            and params.template_update_interval > 0
-            and ((t + 1) % params.template_update_interval == 0)
+        h_prev_list = getattr(step_result, "h_prev_list_next", outputs.get("h_next_list", h_prev_list))
+        reject_streak = int(getattr(step_result, "reject_streak_next", 0))
+        accept_streak = int(getattr(step_result, "accept_streak_next", accept_streak + 1))
+
+        if should_update_template_train(
+            cfg=cfg,
+            epoch=epoch,
+            step_result=step_result,
+            pred_score=pred_score,
+            reject_streak=reject_streak,
+            accept_streak=accept_streak,
+            step_index=t,
         ):
             use_teacher_force_box = is_train and (random.random() < teacher_force_prob)
             template_box_xywh = gt_box_xywh.copy() if use_teacher_force_box else last_good_box_xywh.copy()
-            new_template_crop, _ = sample_target(
+            template_box_xywh = clip_box_xywh(template_box_xywh, img_w, img_h, min_size=min_box)
+
+            new_template_crop, _, _ = sample_target(
                 img,
                 template_box_xywh,
                 search_area_factor=cfg.data.template_factor,
@@ -2248,66 +986,131 @@ def run_one_sequence_rollout(
                 template_memory=template_memory,
                 new_template=new_template_t,
                 max_templates=max_templates,
-                keep_initial_template=keep_initial_template,
+                keep_initial_template=bool(getattr(cfg.train, "keep_initial_template", True)),
             )
 
         final_outputs = outputs
         final_target_boxes = target_boxes_t
         final_search_tensor_for_vis = step_result.search_tensor
-        last_step_result = step_result
+        final_template_input_for_probe = template_input_t.detach().cpu()
 
-    weighted_loss = torch.stack(step_losses) * seq_weights
-    total_loss = weighted_loss.sum()
-
+    total_loss = torch.stack(step_losses).mean()
     agg_loss_dict = {
-        "loss_cls": (torch.stack(step_cls) * seq_weights).sum(),
-        "loss_l1": (torch.stack(step_l1) * seq_weights).sum(),
-        "loss_giou": (torch.stack(step_giou) * seq_weights).sum(),
-        "loss_final_aux": (torch.stack(step_final_aux) * seq_weights).sum(),
-        "recovery_loss_cls": (torch.stack(step_recovery_cls) * seq_weights).sum(),
-        "recovery_box_iou_mean": (torch.stack(step_recovery_iou) * seq_weights).sum(),
+        "loss_cls": torch.stack(step_cls).mean(),
+        "loss_l1": torch.stack(step_l1).mean(),
+        "loss_giou": torch.stack(step_giou).mean(),
+        "recovery_loss_cls": torch.stack(step_recovery_cls).mean(),
+        "recovery_box_iou_mean": torch.stack(step_recovery_iou).mean(),
+        "backbone_loss_cls": torch.stack(step_backbone_cls).mean(),
+        "backbone_loss_score": torch.stack(step_backbone_score).mean(),
     }
-
-    temporal_loss = torch.tensor(0.0, device=device)
-    if bool(getattr(cfg.train, "use_temporal_loss", True)) and len(pred_box_seq) > 1:
-        pred_box_seq_t = torch.stack(pred_box_seq, dim=1)
-        temporal_loss = compute_temporal_smoothness_loss(
-            pred_box_seq=pred_box_seq_t,
-            valid_seq=valid_seq.unsqueeze(0).to(device),
-            center_weight=float(getattr(cfg.train, "temporal_center_weight", 1.0)),
-            size_weight=float(getattr(cfg.train, "temporal_size_weight", 0.25)),
-        )
-        total_loss = total_loss + float(getattr(cfg.train, "temporal_loss_weight", 0.3)) * temporal_loss
 
     stats = {
-        "iou": float((torch.stack(step_ious) * seq_weights).sum().item()),
-        "score": float((torch.stack(step_scores) * seq_weights).sum().item()),
-        "score_tgt": float((torch.stack(step_score_targets) * seq_weights).sum().item()),
-        "alpha": float((torch.stack(step_alphas) * seq_weights).sum().item()),
-        "final_confidence": float((torch.stack(step_final_confs) * seq_weights).sum().item()),
+        "iou": float(torch.stack(step_ious).mean().item()),
+        "score": float(torch.stack(step_scores).mean().item()),
+        "score_tgt": float(torch.stack(step_score_targets).mean().item()),
+        "alpha": float(torch.stack(step_alphas).mean().item()),
+        "final_confidence": float(torch.stack(step_final_confs).mean().item()),
         "recovery_cls": float(agg_loss_dict["recovery_loss_cls"].item()),
         "recovery_iou": float(agg_loss_dict["recovery_box_iou_mean"].item()),
+        "backbone_cls": float(agg_loss_dict["backbone_loss_cls"].item()),
+        "backbone_score": float(agg_loss_dict["backbone_loss_score"].item()),
         "seq_len": len(search_image_paths),
-        "state_norm": 0.0 if h_prev_list is None else 1.0,
         "teacher_force_prob": float(teacher_force_prob),
-        "temporal_loss": float(temporal_loss.item()),
         "final_search_tensor_for_vis": final_search_tensor_for_vis,
-        "last_step_result": last_step_result,
         "skip_batch": False,
     }
+    return total_loss, agg_loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor_for_vis, final_template_input_for_probe
 
-    return total_loss, agg_loss_dict, final_outputs, final_target_boxes, stats
+
+def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train: bool):
+    template_batch, init_box_batch, gt_seq_batch, valid_seq_batch, paths_blob_batch, target_score_batch = parse_temporal_batch(batch)
+    batch_size = template_batch.shape[0]
+
+    loss_list, cls_list, l1_list, giou_list = [], [], [], []
+    recovery_cls_list, recovery_iou_list = [], []
+    backbone_cls_list, backbone_score_list = [], []
+    iou_list, score_list, score_tgt_list = [], [], []
+    alpha_list, final_conf_list = [], []
+
+    final_outputs_any = None
+    final_target_any = None
+    final_search_tensor_any = None
+    final_template_input_any = None
+    skipped = 0
+
+    for b in range(batch_size):
+        paths_b = split_paths(paths_blob_batch[b])
+        loss_b, loss_dict_b, final_outputs_b, final_target_b, stats_b, final_search_tensor_b, final_template_input_b = run_one_sequence_rollout(
+            model=model,
+            criterion=criterion,
+            template=template_batch[b],
+            init_box_xywh=init_box_batch[b],
+            search_image_paths=paths_b,
+            gt_box_seq=gt_seq_batch[b],
+            valid_seq=valid_seq_batch[b],
+            pair_target_score=target_score_batch[b],
+            cfg=cfg,
+            device=device,
+            epoch=epoch,
+            is_train=is_train,
+        )
+
+        if stats_b is not None and stats_b.get("skip_batch", False):
+            skipped += 1
+            continue
+
+        loss_list.append(loss_b)
+        cls_list.append(loss_dict_b["loss_cls"])
+        l1_list.append(loss_dict_b["loss_l1"])
+        giou_list.append(loss_dict_b["loss_giou"])
+        recovery_cls_list.append(loss_dict_b.get("recovery_loss_cls", torch.tensor(0.0, device=device)))
+        recovery_iou_list.append(loss_dict_b.get("recovery_box_iou_mean", torch.tensor(0.0, device=device)))
+        backbone_cls_list.append(loss_dict_b.get("backbone_loss_cls", torch.tensor(0.0, device=device)))
+        backbone_score_list.append(loss_dict_b.get("backbone_loss_score", torch.tensor(0.0, device=device)))
+        iou_list.append(torch.tensor(stats_b["iou"], device=device))
+        score_list.append(torch.tensor(stats_b["score"], device=device))
+        score_tgt_list.append(torch.tensor(stats_b["score_tgt"], device=device))
+        alpha_list.append(torch.tensor(stats_b["alpha"], device=device))
+        final_conf_list.append(torch.tensor(stats_b["final_confidence"], device=device))
+
+        final_outputs_any = final_outputs_b
+        final_target_any = final_target_b
+        final_search_tensor_any = final_search_tensor_b
+        final_template_input_any = final_template_input_b
+
+    if len(loss_list) == 0:
+        return None, None, None, None, {"skip_batch": True, "skip_reason": "all_samples_skipped"}, None, None
+
+    out_loss = torch.stack(loss_list).mean()
+    out_dict = {
+        "loss_cls": torch.stack(cls_list).mean(),
+        "loss_l1": torch.stack(l1_list).mean(),
+        "loss_giou": torch.stack(giou_list).mean(),
+        "recovery_loss_cls": torch.stack(recovery_cls_list).mean(),
+        "recovery_box_iou_mean": torch.stack(recovery_iou_list).mean(),
+        "backbone_loss_cls": torch.stack(backbone_cls_list).mean(),
+        "backbone_loss_score": torch.stack(backbone_score_list).mean(),
+    }
+    stats = {
+        "iou": float(torch.stack(iou_list).mean().item()),
+        "score": float(torch.stack(score_list).mean().item()),
+        "score_tgt": float(torch.stack(score_tgt_list).mean().item()),
+        "alpha": float(torch.stack(alpha_list).mean().item()),
+        "final_confidence": float(torch.stack(final_conf_list).mean().item()),
+        "recovery_cls": float(torch.stack(recovery_cls_list).mean().item()),
+        "recovery_iou": float(torch.stack(recovery_iou_list).mean().item()),
+        "backbone_cls": float(torch.stack(backbone_cls_list).mean().item()),
+        "backbone_score": float(torch.stack(backbone_score_list).mean().item()),
+        "skip_batch": False,
+        "skipped_samples": skipped,
+    }
+    return out_loss, out_dict, final_outputs_any, final_target_any, stats, final_search_tensor_any, final_template_input_any
 
 
-def parse_temporal_batch(batch: Dict[str, Any]):
-    return (
-        batch["template"],
-        batch["init_box_xywh"].float(),
-        batch["search_gt_bbox_xywh_seq"].float(),
-        batch["valid_seq"].float(),
-        batch["search_image_paths_str"],
-    )
-
+# =========================================================
+# Mini infer / online val
+# =========================================================
 
 def build_fixed_mini_infer_sequence(cfg, split: str = "val") -> Optional[str]:
     seq_dir_from_cfg = getattr(cfg.train, "mini_infer_sequence_dir", None)
@@ -2326,6 +1129,35 @@ def build_fixed_mini_infer_sequence(cfg, split: str = "val") -> Optional[str]:
         if os.path.isdir(seq_dir) and os.path.isfile(gt_path):
             return seq_dir
     return None
+
+
+def draw_frame_result(
+    image: Image.Image,
+    pred_box_xywh: np.ndarray,
+    gt_box_xywh: Optional[np.ndarray],
+    frame_id: int,
+    score_raw: float,
+    final_conf: float,
+    save_path: str,
+    update_alpha: float,
+    reason: str,
+) -> None:
+    image = ensure_pil_rgb(image)
+    draw = ImageDraw.Draw(image)
+
+    pred_xyxy = xywh_to_xyxy_np(pred_box_xywh)
+    draw.rectangle([float(v) for v in pred_xyxy.tolist()], outline=(255, 0, 0), width=3)
+
+    if gt_box_xywh is not None:
+        gt_xyxy = xywh_to_xyxy_np(gt_box_xywh)
+        draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
+
+    text = (
+        f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | FinalConf={final_conf:.3f} | "
+        f"alpha={update_alpha:.3f} | {reason}"
+    )
+    draw.text((5, 5), text, fill=(255, 255, 0))
+    image.save(save_path)
 
 
 @torch.no_grad()
@@ -2349,11 +1181,13 @@ def run_fixed_mini_infer(
     mean = tuple(cfg.data.mean)
     std = tuple(cfg.data.std)
     params = get_tracking_policy_params(cfg)
+    min_box = float(getattr(cfg.data, "min_box_size", 2.0))
 
-    first_img = ensure_pil_rgb(Image.open(image_paths[0]).convert("RGB"))
-    first_box = gt_boxes[0].copy()
+    first_img = safe_open_rgb_image(image_paths[0])
+    img_w, img_h = first_img.size
+    first_box = clip_box_xywh(gt_boxes[0].copy(), img_w, img_h, min_size=min_box)
 
-    template_crop, _ = sample_target(
+    template_crop, _, _ = sample_target(
         first_img,
         first_box,
         search_area_factor=cfg.data.template_factor,
@@ -2391,7 +1225,7 @@ def run_fixed_mini_infer(
         )
 
     for idx in range(1, len(image_paths)):
-        img = ensure_pil_rgb(Image.open(image_paths[idx]).convert("RGB"))
+        img = safe_open_rgb_image(image_paths[idx])
 
         if len(template_memory) == 1:
             template_input_t = template_memory[0]
@@ -2412,27 +1246,35 @@ def run_fixed_mini_infer(
         )
 
         current_box_xywh = step_result.final_box_xywh.copy()
-        last_good_box_xywh = step_result.last_good_box_xywh_next.copy()
-        h_prev_list = step_result.h_prev_list_next
-        reject_streak = step_result.reject_streak_next
-        accept_streak = step_result.accept_streak_next
+
+        if hasattr(step_result, "last_good_box_xywh_next") and step_result.last_good_box_xywh_next is not None:
+            last_good_box_xywh = step_result.last_good_box_xywh_next.copy()
+        elif not getattr(step_result, "hard_reject", False) and not getattr(step_result, "suspicious", False):
+            last_good_box_xywh = step_result.final_box_xywh.copy()
+
+        h_prev_list = getattr(step_result, "h_prev_list_next", h_prev_list)
+        reject_streak = int(getattr(step_result, "reject_streak_next", 0))
+        accept_streak = int(getattr(step_result, "accept_streak_next", accept_streak + 1))
 
         pred_boxes.append(current_box_xywh.copy())
-        frame_scores.append(float(step_result.pred_score))
-        frame_final_confs.append(float(step_result.final_confidence))
-        reject_flags.append(1 if step_result.hard_reject or step_result.suspicious else 0)
-        reasons.append(step_result.reason)
+        frame_scores.append(float(getattr(step_result, "pred_score", 0.0)))
+        frame_final_confs.append(float(getattr(step_result, "final_confidence", 0.0)))
+        reject_flags.append(1 if getattr(step_result, "hard_reject", False) or getattr(step_result, "suspicious", False) else 0)
+        reasons.append(str(getattr(step_result, "reason", "na")))
 
         if (
-            step_result.pred_score >= params.template_update_score_threshold
+            float(getattr(step_result, "pred_score", 0.0)) >= params.template_update_score_threshold
             and reject_streak == 0
-            and (not step_result.suspicious)
+            and (not getattr(step_result, "suspicious", False))
             and params.template_update_interval > 0
             and (idx % params.template_update_interval) == 0
         ):
-            new_template_crop, _ = sample_target(
+            template_box_xywh = last_good_box_xywh.copy() if last_good_box_xywh is not None else current_box_xywh.copy()
+            template_box_xywh = clip_box_xywh(template_box_xywh, img.width, img.height, min_size=min_box)
+
+            new_template_crop, _, _ = sample_target(
                 img,
-                last_good_box_xywh,
+                template_box_xywh,
                 search_area_factor=cfg.data.template_factor,
                 output_size=cfg.model.template_size,
             )
@@ -2447,11 +1289,11 @@ def run_fixed_mini_infer(
                 pred_box_xywh=current_box_xywh,
                 gt_box_xywh=gt_boxes[idx] if idx < len(gt_boxes) else None,
                 frame_id=idx + 1,
-                score_raw=float(step_result.pred_score),
-                final_conf=float(step_result.final_confidence),
+                score_raw=float(getattr(step_result, "pred_score", 0.0)),
+                final_conf=float(getattr(step_result, "final_confidence", 0.0)),
                 save_path=os.path.join(save_dir, f"{idx+1:08d}.jpg"),
-                update_alpha=float(step_result.update_alpha),
-                reason=step_result.reason,
+                update_alpha=float(getattr(step_result, "update_alpha", 1.0)),
+                reason=str(getattr(step_result, "reason", "na")),
             )
 
     pred_t = torch.tensor(np.stack(pred_boxes), dtype=torch.float32)
@@ -2487,132 +1329,54 @@ def run_fixed_mini_infer(
 
 
 @torch.no_grad()
-def evaluate_full_sequence(
-    model,
-    cfg,
-    device: torch.device,
-    seq_dir: str,
-):
-    return run_fixed_mini_infer(
-        model=model,
-        cfg=cfg,
-        device=device,
-        seq_dir=seq_dir,
-        save_dir=None,
-        max_frames=None,
-    )
+def validate_online_style_full_video(model, device, cfg):
+    model.eval()
 
+    split_dir = os.path.join(cfg.data.data_root, cfg.data.val_split)
+    seq_names = list_sequence_dirs(split_dir)
+    max_sequences = int(getattr(cfg.train, "online_val_max_sequences", 10))
+    seq_names = seq_names[:max_sequences]
 
-def run_batch_rollout(model, criterion, batch, cfg, device, epoch: int, is_train: bool):
-    template_batch, init_box_batch, gt_seq_batch, valid_seq_batch, paths_blob_batch = parse_temporal_batch(batch)
-    batch_size = template_batch.shape[0]
+    mean_iou_meter = AverageMeter("online_mean_iou")
+    drift_rate_meter = AverageMeter("online_drift_rate")
+    success_rate_meter = AverageMeter("online_success_rate")
 
-    loss_list, cls_list, l1_list, giou_list = [], [], [], []
-    recovery_cls_list, recovery_iou_list = [], []
-    iou_list, score_list, score_tgt_list = [], [], []
-    alpha_list, final_conf_list = [], []
-    seq_len_list, temp_loss_list, tf_prob_list = [], [], []
+    drift_iou_thr = float(getattr(cfg.train, "drift_iou_threshold", 0.2))
+    num_done = 0
 
-    final_outputs_any = None
-    final_target_any = None
-    final_search_tensor_any = None
-    skipped = 0
-
-    for b in range(batch_size):
-        paths_b = split_paths(paths_blob_batch[b])
-        loss_b, loss_dict_b, final_outputs_b, final_target_b, stats_b = run_one_sequence_rollout(
+    for seq_name in seq_names:
+        seq_dir = os.path.join(split_dir, seq_name)
+        stats = run_fixed_mini_infer(
             model=model,
-            criterion=criterion,
-            template=template_batch[b],
-            init_box_xywh=init_box_batch[b],
-            search_image_paths=paths_b,
-            gt_box_seq=gt_seq_batch[b],
-            valid_seq=valid_seq_batch[b],
             cfg=cfg,
             device=device,
-            epoch=epoch,
-            is_train=is_train,
+            seq_dir=seq_dir,
+            save_dir=None,
+            max_frames=None,
         )
-
-        if stats_b is not None and stats_b.get("skip_batch", False):
-            skipped += 1
+        if stats is None:
             continue
 
-        loss_list.append(loss_b)
-        cls_list.append(loss_dict_b["loss_cls"])
-        l1_list.append(loss_dict_b["loss_l1"])
-        giou_list.append(loss_dict_b["loss_giou"])
-        recovery_cls_list.append(loss_dict_b.get("recovery_loss_cls", torch.tensor(0.0, device=device)))
-        recovery_iou_list.append(loss_dict_b.get("recovery_box_iou_mean", torch.tensor(0.0, device=device)))
-        iou_list.append(torch.tensor(stats_b["iou"], device=device))
-        score_list.append(torch.tensor(stats_b["score"], device=device))
-        score_tgt_list.append(torch.tensor(stats_b["score_tgt"], device=device))
-        alpha_list.append(torch.tensor(stats_b["alpha"], device=device))
-        final_conf_list.append(torch.tensor(stats_b["final_confidence"], device=device))
-        seq_len_list.append(torch.tensor(float(stats_b["seq_len"]), device=device))
-        temp_loss_list.append(torch.tensor(stats_b["temporal_loss"], device=device))
-        tf_prob_list.append(torch.tensor(stats_b["teacher_force_prob"], device=device))
+        mean_iou_b = stats["mean_iou"]
+        drift_rate_b = 1.0 if mean_iou_b < drift_iou_thr else 0.0
+        success_rate_b = 1.0 if stats["last_iou"] >= drift_iou_thr else 0.0
 
-        final_outputs_any = final_outputs_b
-        final_target_any = final_target_b
-        final_search_tensor_any = stats_b.get("final_search_tensor_for_vis", None)
+        mean_iou_meter.update(mean_iou_b, 1)
+        drift_rate_meter.update(drift_rate_b, 1)
+        success_rate_meter.update(success_rate_b, 1)
+        num_done += 1
 
-    if len(loss_list) == 0:
-        return None, None, None, None, {"skip_batch": True, "skip_reason": "all_samples_skipped"}, None
-
-    out_loss = torch.stack(loss_list).mean()
-    out_dict = {
-        "loss_cls": torch.stack(cls_list).mean(),
-        "loss_l1": torch.stack(l1_list).mean(),
-        "loss_giou": torch.stack(giou_list).mean(),
-        "recovery_loss_cls": torch.stack(recovery_cls_list).mean(),
-        "recovery_box_iou_mean": torch.stack(recovery_iou_list).mean(),
+    return {
+        "mean_iou": mean_iou_meter.avg,
+        "drift_rate": drift_rate_meter.avg,
+        "success_rate": success_rate_meter.avg,
+        "num_sequences": num_done,
     }
-    stats = {
-        "iou": float(torch.stack(iou_list).mean().item()),
-        "score": float(torch.stack(score_list).mean().item()),
-        "score_tgt": float(torch.stack(score_tgt_list).mean().item()),
-        "alpha": float(torch.stack(alpha_list).mean().item()),
-        "final_confidence": float(torch.stack(final_conf_list).mean().item()),
-        "recovery_cls": float(torch.stack(recovery_cls_list).mean().item()),
-        "recovery_iou": float(torch.stack(recovery_iou_list).mean().item()),
-        "seq_len": float(torch.stack(seq_len_list).mean().item()),
-        "state_norm": 0.0,
-        "teacher_force_prob": float(torch.stack(tf_prob_list).mean().item()),
-        "temporal_loss": float(torch.stack(temp_loss_list).mean().item()),
-        "skip_batch": False,
-        "skipped_samples": skipped,
-    }
-    return out_loss, out_dict, final_outputs_any, final_target_any, stats, final_search_tensor_any
 
 
-@torch.no_grad()
-def run_mid_batch_mini_infer(
-    model,
-    cfg,
-    device: torch.device,
-    fixed_seq_dir: Optional[str],
-    batch_idx: int,
-    epoch: int,
-    mini_infer_dir: str,
-):
-    if fixed_seq_dir is None:
-        return None
-
-    save_vis = bool(getattr(cfg.train, "mini_infer_visualize", False))
-    save_dir = None
-    if save_vis:
-        save_dir = os.path.join(mini_infer_dir, f"epoch_{epoch:03d}_batch_{batch_idx:04d}")
-
-    return run_fixed_mini_infer(
-        model=model,
-        cfg=cfg,
-        device=device,
-        seq_dir=fixed_seq_dir,
-        save_dir=save_dir,
-        max_frames=None,
-    )
-
+# =========================================================
+# Train / val loops
+# =========================================================
 
 def train_one_epoch(
     model,
@@ -2624,7 +1388,6 @@ def train_one_epoch(
     cfg,
     epoch: int,
     total_epochs: int,
-    epoch_start_time: float,
     preview_dir: str,
     fixed_seq_dir: Optional[str],
     mini_infer_dir: str,
@@ -2637,24 +1400,27 @@ def train_one_epoch(
     giou_meter = AverageMeter("giou")
     recovery_cls_meter = AverageMeter("recovery_cls")
     recovery_iou_meter = AverageMeter("recovery_iou")
+    backbone_cls_meter = AverageMeter("backbone_cls")
+    backbone_score_meter = AverageMeter("backbone_score")
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
     alpha_meter = AverageMeter("alpha")
     final_conf_meter = AverageMeter("final_conf")
-    seq_len_meter = AverageMeter("seq_len")
-    temp_loss_meter = AverageMeter("temp_loss")
-    tf_prob_meter = AverageMeter("tf_prob")
 
     num_batches = len(loader)
     skipped_batches = 0
+    start_time = time.time()
+
+    module_probe_interval = int(getattr(cfg.train, "module_probe_interval", 200))
     mini_infer_interval = int(getattr(cfg.train, "mini_infer_batch_interval", 200))
+    save_module_probe = bool(getattr(cfg.train, "save_module_probe", True))
 
     for batch_idx, batch in enumerate(loader, start=1):
         optimizer.zero_grad(set_to_none=True)
 
         with torch.amp.autocast("cuda", enabled=(cfg.train.amp and device.type == "cuda")):
-            loss, loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor = run_batch_rollout(
+            loss, loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor, final_template_input = run_batch_rollout(
                 model=model,
                 criterion=criterion,
                 batch=batch,
@@ -2684,25 +1450,21 @@ def train_one_epoch(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.clip_grad)
             optimizer.step()
 
-        pred_boxes = final_outputs["pred_boxes"]
-        pred_scores = final_outputs["pred_scores"]
-
         loss_meter.update(loss.item(), 1)
         cls_meter.update(loss_dict["loss_cls"].item(), 1)
         l1_meter.update(loss_dict["loss_l1"].item(), 1)
         giou_meter.update(loss_dict["loss_giou"].item(), 1)
         recovery_cls_meter.update(loss_dict.get("recovery_loss_cls", torch.tensor(0.0)).item(), 1)
         recovery_iou_meter.update(loss_dict.get("recovery_box_iou_mean", torch.tensor(0.0)).item(), 1)
+        backbone_cls_meter.update(loss_dict.get("backbone_loss_cls", torch.tensor(0.0)).item(), 1)
+        backbone_score_meter.update(loss_dict.get("backbone_loss_score", torch.tensor(0.0)).item(), 1)
         iou_meter.update(stats["iou"], 1)
         score_meter.update(stats["score"], 1)
         score_target_meter.update(stats["score_tgt"], 1)
         alpha_meter.update(stats["alpha"], 1)
         final_conf_meter.update(stats["final_confidence"], 1)
-        seq_len_meter.update(stats["seq_len"], 1)
-        temp_loss_meter.update(stats["temporal_loss"], 1)
-        tf_prob_meter.update(stats["teacher_force_prob"], 1)
 
-        epoch_eta = compute_eta(epoch_start_time, batch_idx, num_batches)
+        eta = compute_eta(start_time, batch_idx, num_batches)
         lr_now = optimizer.param_groups[0]["lr"]
 
         print(
@@ -2714,16 +1476,15 @@ def train_one_epoch(
             f"GIoU {giou_meter.avg:.4f} | "
             f"RecoveryCls {recovery_cls_meter.avg:.4f} | "
             f"RecoveryIoU {recovery_iou_meter.avg:.4f} | "
+            f"BackboneCls {backbone_cls_meter.avg:.4f} | "
+            f"BackboneScore {backbone_score_meter.avg:.4f} | "
             f"IoU {iou_meter.avg:.4f} | "
             f"ScoreRaw {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
             f"Alpha {alpha_meter.avg:.4f} | "
             f"FinalConf {final_conf_meter.avg:.4f} | "
-            f"Temp {temp_loss_meter.avg:.4f} | "
-            f"TFProb {tf_prob_meter.avg:.3f} | "
-            f"SeqLen {seq_len_meter.avg:.2f} | "
             f"Skipped {skipped_batches} | "
-            f"LR {lr_now:.6e} | ETA {epoch_eta}"
+            f"LR {lr_now:.6e} | ETA {eta}"
         )
 
         if batch_idx == 1 and final_outputs is not None and final_target_boxes is not None and final_search_tensor is not None:
@@ -2732,30 +1493,54 @@ def train_one_epoch(
             title = (
                 f"Train E{epoch:03d} "
                 f"IoU={stats['iou']:.3f} "
-                f"ScoreRaw={pred_scores.detach().sigmoid().mean().item():.3f} "
+                f"ScoreRaw={final_outputs['pred_scores'].detach().sigmoid().mean().item():.3f} "
                 f"Alpha={stats['alpha']:.3f} "
                 f"FinalConf={stats['final_confidence']:.3f}"
             )
             draw_boxes_on_search_image(
                 search_tensor=final_search_tensor,
                 gt_box_norm=final_target_boxes[0].detach().cpu(),
-                pred_box_norm=pred_boxes[0].detach().cpu(),
+                pred_box_norm=final_outputs["pred_boxes"][0].detach().cpu(),
                 mean=cfg.data.mean,
                 std=cfg.data.std,
                 save_path=save_path,
                 title_text=title,
             )
 
-        if fixed_seq_dir is not None and mini_infer_interval > 0 and (batch_idx % mini_infer_interval == 0):
-            model.eval()
-            mid_stats = run_mid_batch_mini_infer(
+        if (
+            save_module_probe
+            and final_outputs is not None
+            and final_target_boxes is not None
+            and final_search_tensor is not None
+            and final_template_input is not None
+            and (batch_idx == 1 or batch_idx % module_probe_interval == 0)
+        ):
+            module_probe_dir = os.path.join(
+                preview_dir,
+                f"train_module_probe_epoch_{epoch:03d}_batch_{batch_idx:04d}",
+            )
+            save_module_probe_visualization(
                 model=model,
                 cfg=cfg,
                 device=device,
-                fixed_seq_dir=fixed_seq_dir,
-                batch_idx=batch_idx,
-                epoch=epoch,
-                mini_infer_dir=mini_infer_dir,
+                template_input=final_template_input,
+                search_tensor=final_search_tensor,
+                gt_box_norm=final_target_boxes[0].detach().cpu(),
+                save_dir=module_probe_dir,
+                prefix=f"train_e{epoch:03d}_b{batch_idx:04d}",
+            )
+
+        if fixed_seq_dir is not None and mini_infer_interval > 0 and (batch_idx % mini_infer_interval == 0):
+            model.eval()
+            mid_stats = run_fixed_mini_infer(
+                model=model,
+                cfg=cfg,
+                device=device,
+                seq_dir=fixed_seq_dir,
+                save_dir=os.path.join(mini_infer_dir, f"epoch_{epoch:03d}_batch_{batch_idx:04d}")
+                if bool(getattr(cfg.train, "mini_infer_visualize", False))
+                else None,
+                max_frames=None,
             )
             model.train()
 
@@ -2778,14 +1563,13 @@ def train_one_epoch(
         "giou": giou_meter.avg,
         "recovery_cls": recovery_cls_meter.avg,
         "recovery_iou": recovery_iou_meter.avg,
+        "backbone_cls": backbone_cls_meter.avg,
+        "backbone_score": backbone_score_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
+        "score_tgt": score_target_meter.avg,
         "alpha": alpha_meter.avg,
         "final_confidence": final_conf_meter.avg,
-        "seq_len": seq_len_meter.avg,
-        "state_norm": 0.0,
-        "temporal_loss": temp_loss_meter.avg,
-        "teacher_force_prob": tf_prob_meter.avg,
         "skipped_batches": skipped_batches,
     }
 
@@ -2800,20 +1584,21 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
     giou_meter = AverageMeter("giou")
     recovery_cls_meter = AverageMeter("recovery_cls")
     recovery_iou_meter = AverageMeter("recovery_iou")
+    backbone_cls_meter = AverageMeter("backbone_cls")
+    backbone_score_meter = AverageMeter("backbone_score")
     iou_meter = AverageMeter("iou")
     score_meter = AverageMeter("score")
     score_target_meter = AverageMeter("score_tgt")
     alpha_meter = AverageMeter("alpha")
     final_conf_meter = AverageMeter("final_conf")
-    seq_len_meter = AverageMeter("seq_len")
-    temp_loss_meter = AverageMeter("temp_loss")
 
     num_batches = len(loader)
     start_time = time.time()
     skipped_batches = 0
+    save_module_probe = bool(getattr(cfg.train, "save_module_probe", True))
 
     for batch_idx, batch in enumerate(loader, start=1):
-        loss, loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor = run_batch_rollout(
+        loss, loss_dict, final_outputs, final_target_boxes, stats, final_search_tensor, final_template_input = run_batch_rollout(
             model=model,
             criterion=criterion,
             batch=batch,
@@ -2830,22 +1615,19 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
             skipped_batches += 1
             continue
 
-        pred_boxes = final_outputs["pred_boxes"]
-        pred_scores = final_outputs["pred_scores"]
-
         loss_meter.update(loss.item(), 1)
         cls_meter.update(loss_dict["loss_cls"].item(), 1)
         l1_meter.update(loss_dict["loss_l1"].item(), 1)
         giou_meter.update(loss_dict["loss_giou"].item(), 1)
         recovery_cls_meter.update(loss_dict.get("recovery_loss_cls", torch.tensor(0.0)).item(), 1)
         recovery_iou_meter.update(loss_dict.get("recovery_box_iou_mean", torch.tensor(0.0)).item(), 1)
+        backbone_cls_meter.update(loss_dict.get("backbone_loss_cls", torch.tensor(0.0)).item(), 1)
+        backbone_score_meter.update(loss_dict.get("backbone_loss_score", torch.tensor(0.0)).item(), 1)
         iou_meter.update(stats["iou"], 1)
         score_meter.update(stats["score"], 1)
         score_target_meter.update(stats["score_tgt"], 1)
         alpha_meter.update(stats["alpha"], 1)
         final_conf_meter.update(stats["final_confidence"], 1)
-        seq_len_meter.update(stats["seq_len"], 1)
-        temp_loss_meter.update(stats["temporal_loss"], 1)
 
         eta = compute_eta(start_time, batch_idx, num_batches)
         print(
@@ -2857,13 +1639,13 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
             f"GIoU {giou_meter.avg:.4f} | "
             f"RecoveryCls {recovery_cls_meter.avg:.4f} | "
             f"RecoveryIoU {recovery_iou_meter.avg:.4f} | "
+            f"BackboneCls {backbone_cls_meter.avg:.4f} | "
+            f"BackboneScore {backbone_score_meter.avg:.4f} | "
             f"IoU {iou_meter.avg:.4f} | "
             f"ScoreRaw {score_meter.avg:.4f} | "
             f"ScoreTgt {score_target_meter.avg:.4f} | "
             f"Alpha {alpha_meter.avg:.4f} | "
             f"FinalConf {final_conf_meter.avg:.4f} | "
-            f"Temp {temp_loss_meter.avg:.4f} | "
-            f"SeqLen {seq_len_meter.avg:.2f} | "
             f"Skipped {skipped_batches} | ETA {eta}"
         )
 
@@ -2873,18 +1655,38 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
             title = (
                 f"Val E{epoch:03d} "
                 f"IoU={stats['iou']:.3f} "
-                f"ScoreRaw={pred_scores.detach().sigmoid().mean().item():.3f} "
+                f"ScoreRaw={final_outputs['pred_scores'].detach().sigmoid().mean().item():.3f} "
                 f"Alpha={stats['alpha']:.3f} "
                 f"FinalConf={stats['final_confidence']:.3f}"
             )
             draw_boxes_on_search_image(
                 search_tensor=final_search_tensor,
                 gt_box_norm=final_target_boxes[0].detach().cpu(),
-                pred_box_norm=pred_boxes[0].detach().cpu(),
+                pred_box_norm=final_outputs["pred_boxes"][0].detach().cpu(),
                 mean=cfg.data.mean,
                 std=cfg.data.std,
                 save_path=save_path,
                 title_text=title,
+            )
+
+        if (
+            save_module_probe
+            and batch_idx == 1
+            and final_outputs is not None
+            and final_target_boxes is not None
+            and final_search_tensor is not None
+            and final_template_input is not None
+        ):
+            module_probe_dir = os.path.join(preview_dir, f"val_module_probe_epoch_{epoch:03d}")
+            save_module_probe_visualization(
+                model=model,
+                cfg=cfg,
+                device=device,
+                template_input=final_template_input,
+                search_tensor=final_search_tensor,
+                gt_box_norm=final_target_boxes[0].detach().cpu(),
+                save_dir=module_probe_dir,
+                prefix=f"val_e{epoch:03d}",
             )
 
     return {
@@ -2894,60 +1696,20 @@ def validate_one_epoch(model, criterion, loader, device, cfg, epoch: int, total_
         "giou": giou_meter.avg,
         "recovery_cls": recovery_cls_meter.avg,
         "recovery_iou": recovery_iou_meter.avg,
+        "backbone_cls": backbone_cls_meter.avg,
+        "backbone_score": backbone_score_meter.avg,
         "iou": iou_meter.avg,
         "score": score_meter.avg,
+        "score_tgt": score_target_meter.avg,
         "alpha": alpha_meter.avg,
         "final_confidence": final_conf_meter.avg,
-        "seq_len": seq_len_meter.avg,
-        "state_norm": 0.0,
-        "temporal_loss": temp_loss_meter.avg,
         "skipped_batches": skipped_batches,
     }
 
 
-@torch.no_grad()
-def validate_online_style_full_video(model, device, cfg):
-    model.eval()
-
-    split_dir = os.path.join(cfg.data.data_root, cfg.data.val_split)
-    seq_names = list_sequence_dirs(split_dir)
-    max_sequences = int(getattr(cfg.train, "online_val_max_sequences", 10))
-    seq_names = seq_names[:max_sequences]
-
-    mean_iou_meter = AverageMeter("online_mean_iou")
-    drift_rate_meter = AverageMeter("online_drift_rate")
-    success_rate_meter = AverageMeter("online_success_rate")
-
-    drift_iou_thr = float(getattr(cfg.train, "drift_iou_threshold", 0.2))
-    num_done = 0
-
-    for seq_name in seq_names:
-        seq_dir = os.path.join(split_dir, seq_name)
-        stats = evaluate_full_sequence(
-            model=model,
-            cfg=cfg,
-            device=device,
-            seq_dir=seq_dir,
-        )
-        if stats is None:
-            continue
-
-        mean_iou_b = stats["mean_iou"]
-        drift_rate_b = 1.0 if mean_iou_b < drift_iou_thr else 0.0
-        success_rate_b = 1.0 if stats["last_iou"] >= drift_iou_thr else 0.0
-
-        mean_iou_meter.update(mean_iou_b, 1)
-        drift_rate_meter.update(drift_rate_b, 1)
-        success_rate_meter.update(success_rate_b, 1)
-        num_done += 1
-
-    return {
-        "mean_iou": mean_iou_meter.avg,
-        "drift_rate": drift_rate_meter.avg,
-        "success_rate": success_rate_meter.avg,
-        "num_sequences": num_done,
-    }
-
+# =========================================================
+# Scheduler / checkpoint
+# =========================================================
 
 class WarmupCosineScheduler:
     def __init__(self, optimizer, base_lr, min_lr, total_epochs, warmup_epochs=5):
@@ -3008,68 +1770,28 @@ def save_checkpoint(model, optimizer, scheduler, scaler, epoch: int, history: Di
     )
 
 
-def save_history_json(history: Dict[str, List[float]], save_path: str) -> None:
-    with open(save_path, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
-
-
-def save_training_curves(history: Dict[str, List[float]], save_dir: str) -> None:
-    ensure_dir(save_dir)
-    epochs = list(range(1, len(history["train_loss"]) + 1))
-
-    def _save_curve(y1, y2, title, ylabel, fname, label1, label2):
-        if len(y1) == 0 or len(y2) == 0:
-            return
-        plt.figure(figsize=(8, 5))
-        plt.plot(epochs, y1, label=label1)
-        plt.plot(epochs, y2, label=label2)
-        plt.xlabel("Epoch")
-        plt.ylabel(ylabel)
-        plt.title(title)
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.savefig(os.path.join(save_dir, fname))
-        plt.close()
-
-    _save_curve(history["train_loss"], history["val_loss"], "Training / Validation Loss", "Loss", "loss_curve.png", "train_loss", "val_loss")
-    _save_curve(history["train_iou"], history["val_iou"], "Training / Validation IoU", "IoU", "iou_curve.png", "train_iou", "val_iou")
-    _save_curve(history["train_score"], history["val_score"], "Training / Validation ScoreRaw", "ScoreRaw", "score_curve.png", "train_score", "val_score")
-    _save_curve(history["train_final_confidence"], history["val_final_confidence"], "Training / Validation Final Confidence", "Final Confidence", "final_conf_curve.png", "train_final_conf", "val_final_conf")
-    _save_curve(history["online_val_mean_iou"], history["mini_infer_mean_iou"], "Online Val / Mini Infer Mean IoU", "Mean IoU", "tracking_quality_curve.png", "online_val_mean_iou", "mini_infer_mean_iou")
-
-    if len(history["online_val_drift_rate"]) > 0 and len(history["mini_infer_rejects"]) > 0:
-        plt.figure(figsize=(8, 5))
-        plt.plot(epochs, history["online_val_drift_rate"], label="online_val_drift_rate")
-        plt.plot(epochs, history["mini_infer_rejects"], label="mini_infer_rejects")
-        plt.xlabel("Epoch")
-        plt.ylabel("Value")
-        plt.title("Drift / Reject Trend")
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.savefig(os.path.join(save_dir, "drift_reject_curve.png"))
-        plt.close()
-
-
 def init_empty_history() -> Dict[str, List[float]]:
     return {
         "train_loss": [],
         "train_iou": [],
         "train_score": [],
+        "train_score_tgt": [],
         "train_alpha": [],
         "train_final_confidence": [],
         "train_recovery_cls": [],
         "train_recovery_iou": [],
-        "train_state_norm": [],
+        "train_backbone_cls": [],
+        "train_backbone_score": [],
         "val_loss": [],
         "val_iou": [],
         "val_score": [],
+        "val_score_tgt": [],
         "val_alpha": [],
         "val_final_confidence": [],
         "val_recovery_cls": [],
         "val_recovery_iou": [],
-        "val_state_norm": [],
+        "val_backbone_cls": [],
+        "val_backbone_score": [],
         "online_val_mean_iou": [],
         "online_val_drift_rate": [],
         "online_val_success_rate": [],
@@ -3083,108 +1805,12 @@ def init_empty_history() -> Dict[str, List[float]]:
     }
 
 
-def merge_history(base_history: Dict[str, List[float]], loaded_history: Optional[Dict[str, List[float]]]) -> Dict[str, List[float]]:
-    if loaded_history is None:
-        return base_history
-    for k in base_history.keys():
-        if k in loaded_history and isinstance(loaded_history[k], list):
-            base_history[k] = loaded_history[k]
-    return base_history
-
-
-def infer_best_metrics_from_history(history: Dict[str, List[float]]) -> Tuple[float, float, float]:
-    best_val_iou = max(history.get("val_iou", [-1.0])) if len(history.get("val_iou", [])) > 0 else -1.0
-    best_online_mean_iou = (
-        max(history.get("online_val_mean_iou", [-1.0]))
-        if len(history.get("online_val_mean_iou", [])) > 0
-        else -1.0
-    )
-    best_mini_infer_mean_iou = (
-        max(history.get("mini_infer_mean_iou", [-1.0]))
-        if len(history.get("mini_infer_mean_iou", [])) > 0
-        else -1.0
-    )
-    return best_val_iou, best_online_mean_iou, best_mini_infer_mean_iou
-
-
-def try_resume(
-    model,
-    optimizer,
-    scheduler,
-    scaler,
-    history: Dict[str, List[float]],
-    exp_dir: str,
-    ckpt_dir: str,
-    resume_path: str,
-    no_resume: bool,
-):
-    if no_resume:
-        print("[Resume] disabled by --no_resume")
-        return 1, history, -1.0, -1.0, -1.0
-
-    final_resume_path = resume_path.strip()
-    if final_resume_path == "":
-        final_resume_path = os.path.join(ckpt_dir, "latest.pth")
-
-    if not os.path.isfile(final_resume_path):
-        print(f"[Resume] checkpoint not found, start fresh: {final_resume_path}")
-        return 1, history, -1.0, -1.0, -1.0
-
-    print(f"[Resume] loading: {final_resume_path}")
-    ckpt = torch.load(final_resume_path, map_location="cpu")
-
-    if "model" in ckpt:
-        model.load_state_dict(ckpt["model"], strict=True)
-    else:
-        model.load_state_dict(ckpt, strict=True)
-        print("[Resume] model-only checkpoint detected")
-        return 1, history, -1.0, -1.0, -1.0
-
-    if "optimizer" in ckpt and ckpt["optimizer"] is not None:
-        optimizer.load_state_dict(ckpt["optimizer"])
-
-    if "scheduler" in ckpt and ckpt["scheduler"] is not None and scheduler is not None:
-        try:
-            scheduler.load_state_dict(ckpt["scheduler"])
-        except Exception as e:
-            print(f"[Resume] scheduler load skipped: {e}")
-
-    if "scaler" in ckpt and ckpt["scaler"] is not None and scaler is not None:
-        try:
-            scaler.load_state_dict(ckpt["scaler"])
-        except Exception as e:
-            print(f"[Resume] scaler load skipped: {e}")
-
-    loaded_history = ckpt.get("history", None)
-
-    history_json_path = os.path.join(exp_dir, "history.json")
-    if loaded_history is None and os.path.isfile(history_json_path):
-        try:
-            with open(history_json_path, "r", encoding="utf-8") as f:
-                loaded_history = json.load(f)
-            print(f"[Resume] history loaded from json: {history_json_path}")
-        except Exception as e:
-            print(f"[Resume] history json load skipped: {e}")
-
-    history = merge_history(history, loaded_history)
-    best_val_iou, best_online_mean_iou, best_mini_infer_mean_iou = infer_best_metrics_from_history(history)
-
-    last_epoch = int(ckpt.get("epoch", 0))
-    start_epoch = last_epoch + 1
-
-    print(
-        f"[Resume] loaded_epoch={last_epoch} | "
-        f"next_epoch={start_epoch} | "
-        f"best_val_iou={best_val_iou:.4f} | "
-        f"best_online_mean_iou={best_online_mean_iou:.4f} | "
-        f"best_mini_infer_mean_iou={best_mini_infer_mean_iou:.4f}"
-    )
-
-    return start_epoch, history, best_val_iou, best_online_mean_iou, best_mini_infer_mean_iou
-
+# =========================================================
+# Main
+# =========================================================
 
 def main():
-    args = parse_args()
+    _ = parse_args()
     cfg = get_config()
     set_seed(cfg.train.seed)
 
@@ -3194,17 +1820,25 @@ def main():
     exp_dir = os.path.join(cfg.train.output_dir, cfg.train.exp_name)
     ckpt_dir = os.path.join(exp_dir, "checkpoints")
     vis_dir = os.path.join(exp_dir, "visualizations")
-    curve_dir = os.path.join(exp_dir, "curves")
     mini_infer_dir = os.path.join(exp_dir, "mini_infer")
 
     ensure_dir(exp_dir)
     ensure_dir(ckpt_dir)
     ensure_dir(vis_dir)
-    ensure_dir(curve_dir)
     ensure_dir(mini_infer_dir)
 
-    train_dataset = GOT10KTrackingDataset(cfg=cfg, split="train", transform=None, normalize=True)
-    val_dataset = GOT10KTrackingDataset(cfg=cfg, split="val", transform=None, normalize=True)
+    train_dataset = GOT10KTrackingDataset(
+        cfg=cfg,
+        split="train",
+        transform=build_default_bbox_pair_transform(cfg, "train"),
+        normalize=True,
+    )
+    val_dataset = GOT10KTrackingDataset(
+        cfg=cfg,
+        split="val",
+        transform=None,
+        normalize=True,
+    )
 
     train_loader = DataLoader(
         train_dataset,
@@ -3252,26 +1886,9 @@ def main():
         print("[Mini Infer Sequence] not found")
 
     history = init_empty_history()
-
-    start_epoch, history, best_val_iou, best_online_mean_iou, best_mini_infer_mean_iou = try_resume(
-        model=model,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        scaler=scaler,
-        history=history,
-        exp_dir=exp_dir,
-        ckpt_dir=ckpt_dir,
-        resume_path=args.resume,
-        no_resume=args.no_resume,
-    )
-
     global_start_time = time.time()
 
-    if start_epoch > cfg.train.epochs:
-        print(f"[Done] start_epoch ({start_epoch}) > total epochs ({cfg.train.epochs}). Nothing to train.")
-        return
-
-    for epoch in range(start_epoch, cfg.train.epochs + 1):
+    for epoch in range(1, cfg.train.epochs + 1):
         print("\n" + "=" * 120)
         print(f"[Epoch {epoch:03d}/{cfg.train.epochs:03d}] START")
         print("=" * 120)
@@ -3288,7 +1905,6 @@ def main():
             cfg=cfg,
             epoch=epoch,
             total_epochs=cfg.train.epochs,
-            epoch_start_time=epoch_start,
             preview_dir=vis_dir,
             fixed_seq_dir=fixed_seq_dir,
             mini_infer_dir=mini_infer_dir,
@@ -3330,39 +1946,43 @@ def main():
             "final_reason": "",
         }
         if fixed_seq_dir is not None:
-            mini_seq_save_dir = os.path.join(mini_infer_dir, f"epoch_{epoch:03d}")
+            epoch_mini_dir = os.path.join(mini_infer_dir, f"epoch_{epoch:03d}")
             mini_infer_stats = run_fixed_mini_infer(
                 model=model,
                 cfg=cfg,
                 device=device,
                 seq_dir=fixed_seq_dir,
-                save_dir=mini_seq_save_dir if bool(getattr(cfg.train, "mini_infer_visualize", False)) else None,
-                max_frames=None,
+                save_dir=epoch_mini_dir if bool(getattr(cfg.train, "mini_infer_visualize", True)) else None,
+                max_frames=getattr(cfg.train, "mini_infer_max_frames", None),
             ) or mini_infer_stats
 
         scheduler.step()
 
         epoch_time = time.time() - epoch_start
         total_elapsed = time.time() - global_start_time
-        remaining = (total_elapsed / max(epoch - start_epoch + 1, 1)) * (cfg.train.epochs - epoch)
+        remaining = (total_elapsed / max(epoch, 1)) * (cfg.train.epochs - epoch)
 
         history["train_loss"].append(train_stats["loss"])
         history["train_iou"].append(train_stats["iou"])
         history["train_score"].append(train_stats["score"])
+        history["train_score_tgt"].append(train_stats["score_tgt"])
         history["train_alpha"].append(train_stats["alpha"])
         history["train_final_confidence"].append(train_stats["final_confidence"])
         history["train_recovery_cls"].append(train_stats["recovery_cls"])
         history["train_recovery_iou"].append(train_stats["recovery_iou"])
-        history["train_state_norm"].append(train_stats["state_norm"])
+        history["train_backbone_cls"].append(train_stats["backbone_cls"])
+        history["train_backbone_score"].append(train_stats["backbone_score"])
 
         history["val_loss"].append(val_stats["loss"])
         history["val_iou"].append(val_stats["iou"])
         history["val_score"].append(val_stats["score"])
+        history["val_score_tgt"].append(val_stats["score_tgt"])
         history["val_alpha"].append(val_stats["alpha"])
         history["val_final_confidence"].append(val_stats["final_confidence"])
         history["val_recovery_cls"].append(val_stats["recovery_cls"])
         history["val_recovery_iou"].append(val_stats["recovery_iou"])
-        history["val_state_norm"].append(val_stats["state_norm"])
+        history["val_backbone_cls"].append(val_stats["backbone_cls"])
+        history["val_backbone_score"].append(val_stats["backbone_score"])
 
         history["online_val_mean_iou"].append(online_val_stats["mean_iou"])
         history["online_val_drift_rate"].append(online_val_stats["drift_rate"])
@@ -3377,8 +1997,22 @@ def main():
 
         history["lr"].append(float(optimizer.param_groups[0]["lr"]))
 
-        save_history_json(history, os.path.join(exp_dir, "history.json"))
-        save_training_curves(history, curve_dir)
+        save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "latest.pth"))
+        save_checkpoint(
+            model,
+            optimizer,
+            scheduler,
+            scaler,
+            epoch,
+            history,
+            os.path.join(
+                ckpt_dir,
+                f"epoch_{epoch:03d}_valIoU_{val_stats['iou']:.4f}_valLoss_{val_stats['loss']:.4f}.pth",
+            ),
+        )
+
+        with open(os.path.join(exp_dir, "history.json"), "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
 
         print("-" * 120)
         print(
@@ -3391,20 +2025,25 @@ def main():
             f"[Train] Loss {train_stats['loss']:.4f} | "
             f"IoU {train_stats['iou']:.4f} | "
             f"ScoreRaw {train_stats['score']:.4f} | "
+            f"ScoreTgt {train_stats['score_tgt']:.4f} | "
             f"Alpha {train_stats['alpha']:.4f} | "
             f"FinalConf {train_stats['final_confidence']:.4f} | "
             f"RecoveryCls {train_stats['recovery_cls']:.4f} | "
             f"RecoveryIoU {train_stats['recovery_iou']:.4f} | "
-            f"TFProb {train_stats['teacher_force_prob']:.3f}"
+            f"BackboneCls {train_stats['backbone_cls']:.4f} | "
+            f"BackboneScore {train_stats['backbone_score']:.4f}"
         )
         print(
             f"[Valid] Loss {val_stats['loss']:.4f} | "
             f"IoU {val_stats['iou']:.4f} | "
             f"ScoreRaw {val_stats['score']:.4f} | "
+            f"ScoreTgt {val_stats['score_tgt']:.4f} | "
             f"Alpha {val_stats['alpha']:.4f} | "
             f"FinalConf {val_stats['final_confidence']:.4f} | "
             f"RecoveryCls {val_stats['recovery_cls']:.4f} | "
-            f"RecoveryIoU {val_stats['recovery_iou']:.4f}"
+            f"RecoveryIoU {val_stats['recovery_iou']:.4f} | "
+            f"BackboneCls {val_stats['backbone_cls']:.4f} | "
+            f"BackboneScore {val_stats['backbone_score']:.4f}"
         )
         print(
             f"[Online Val | FULL VIDEO] MeanIoU {online_val_stats['mean_iou']:.4f} | "
@@ -3424,34 +2063,7 @@ def main():
         print(f"[LR] {optimizer.param_groups[0]['lr']:.6e}")
         print("-" * 120)
 
-        latest_path = os.path.join(ckpt_dir, "latest.pth")
-        save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, latest_path)
-
-        epoch_path = os.path.join(
-            ckpt_dir,
-            f"epoch_{epoch:03d}_valIoU_{val_stats['iou']:.4f}_valLoss_{val_stats['loss']:.4f}.pth",
-        )
-        save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, epoch_path)
-
-        if val_stats["iou"] > best_val_iou:
-            best_val_iou = val_stats["iou"]
-            save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "best.pth"))
-            print(f"[Best Updated] epoch={epoch:03d} | val_iou={best_val_iou:.4f}")
-
-        if online_val_stats["mean_iou"] > best_online_mean_iou:
-            best_online_mean_iou = online_val_stats["mean_iou"]
-            save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "best_online.pth"))
-            print(f"[Best Online Updated] epoch={epoch:03d} | online_mean_iou={best_online_mean_iou:.4f}")
-
-        if mini_infer_stats["mean_iou"] > best_mini_infer_mean_iou:
-            best_mini_infer_mean_iou = mini_infer_stats["mean_iou"]
-            save_checkpoint(model, optimizer, scheduler, scaler, epoch, history, os.path.join(ckpt_dir, "best_mini_infer.pth"))
-            print(f"[Best MiniInfer Updated] epoch={epoch:03d} | mini_infer_mean_iou={best_mini_infer_mean_iou:.4f}")
-
     print("\nTraining completed.")
-    print(f"Best batch validation IoU: {best_val_iou:.4f}")
-    print(f"Best online validation Mean IoU: {best_online_mean_iou:.4f}")
-    print(f"Best mini infer Mean IoU: {best_mini_infer_mean_iou:.4f}")
 
 
 if __name__ == "__main__":
