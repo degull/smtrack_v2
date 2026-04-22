@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import os
 import sys
-
-ROOT = os.path.dirname(os.path.dirname(__file__))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+ROOT = os.path.dirname(os.path.dirname(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 
 def _build_activation(name: str) -> nn.Module:
@@ -27,16 +27,56 @@ def _build_activation(name: str) -> nn.Module:
     raise ValueError(f"Unsupported activation: {name}")
 
 
+class TargetAwareInterpolator(nn.Module):
+    """
+    Interpolation-style updater.
+
+    Instead of:
+        x <- x + small_delta
+
+    Use:
+        x <- (1-alpha) * x + alpha * candidate
+
+    where alpha is stronger on target tokens and very weak on background tokens.
+    """
+
+    def __init__(
+        self,
+        target_gain: float,
+        background_gain: float,
+        max_alpha: float,
+    ) -> None:
+        super().__init__()
+        self.target_gain = float(target_gain)
+        self.background_gain = float(background_gain)
+        self.max_alpha = float(max_alpha)
+
+    def forward(
+        self,
+        base: torch.Tensor,
+        candidate: torch.Tensor,
+        target_route: torch.Tensor,
+        background_route: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        alpha = (
+            self.target_gain * target_route
+            + self.background_gain * background_route
+        ).clamp(0.0, self.max_alpha)
+
+        out = (1.0 - alpha) * base + alpha * candidate
+        return out, alpha
+
+
 class TargetPreservingBackboneBlock(nn.Module):
     """
-    Strong target-preserving backbone block.
+    Backbone block with real target-aware interpolation.
 
-    Design goals:
-      1) keep TGSN target prior alive across blocks
-      2) make state/ffn updates conservative
-      3) use x_in + target prototype as stable correction reference
-      4) explicitly suppress background-routed outputs
-      5) apply final hard target anchor before leaving the block
+    Main idea:
+      1) build target/background prior
+      2) do state update with interpolation, not tiny residual
+      3) do FFN update with interpolation, not tiny residual
+      4) directly suppress background route
+      5) strongly anchor output back to target prototype / TGSN-preserved input
     """
 
     def __init__(
@@ -64,39 +104,37 @@ class TargetPreservingBackboneBlock(nn.Module):
         state_gate_scale: float = 1.0,
         residual_gate_scale: float = 1.0,
 
-        target_gain: float = 0.03,
-        background_suppress_gain: float = 0.00,
+        target_gain: float = 0.04,
+        background_suppress_gain: float = 0.01,
         prototype_align_gain: float = 0.03,
 
         min_token_keep_ratio: float = 0.97,
         state_residual_keep_ratio: float = 0.97,
 
-        state_update_gain: float = 0.01,
-        ffn_update_gain: float = 0.015,
+        state_update_gain: float = 0.18,
+        ffn_update_gain: float = 0.25,
 
         use_target_residual_anchor: bool = True,
-        target_residual_anchor_gain: float = 0.12,
+        target_residual_anchor_gain: float = 0.40,
 
         use_prior_gated_state_update: bool = True,
         prior_gated_state_min_scale: float = 0.25,
 
         use_target_masked_ffn: bool = True,
-        target_masked_ffn_gain: float = 0.08,
+        target_masked_ffn_gain: float = 0.12,
 
         prototype_align_residual: bool = True,
 
-        # output correction
         use_output_target_correction: bool = True,
-        output_target_gain: float = 0.20,
-        output_background_suppress_gain: float = 0.05,
-        output_anchor_gain: float = 0.20,
-        output_proto_align_gain: float = 0.20,
+        output_target_gain: float = 0.35,
+        output_background_suppress_gain: float = 0.10,
+        output_anchor_gain: float = 0.30,
+        output_proto_align_gain: float = 0.30,
 
-        # new stronger correction controls
         output_input_mix_gain: float = 0.70,
         output_proto_mix_gain: float = 0.80,
         output_feat_mix_gain: float = 0.20,
-        output_hard_anchor_gain: float = 0.35,
+        output_hard_anchor_gain: float = 0.50,
         output_bg_vector_suppress_gain: float = 0.10,
     ) -> None:
         super().__init__()
@@ -161,7 +199,6 @@ class TargetPreservingBackboneBlock(nn.Module):
         self.norm_out = nn.LayerNorm(dim)
         self.norm_corr = nn.LayerNorm(dim)
 
-        # target/background prior heads
         self.target_prior_head = nn.Sequential(
             nn.Linear(dim, dim, bias=True),
             _build_activation(act_layer),
@@ -173,7 +210,6 @@ class TargetPreservingBackboneBlock(nn.Module):
             nn.Linear(dim, 1, bias=True),
         )
 
-        # state update
         self.state_in_proj = nn.Linear(dim, state_dim, bias=True)
         self.state_prev_proj = nn.Linear(state_dim, state_dim, bias=True)
         self.state_gate_head = nn.Sequential(
@@ -183,7 +219,6 @@ class TargetPreservingBackboneBlock(nn.Module):
         )
         self.state_out_proj = nn.Linear(state_dim, dim, bias=True)
 
-        # target/background feature branches
         self.target_proj = nn.Sequential(
             nn.Linear(dim, dim, bias=True),
             _build_activation(act_layer),
@@ -206,7 +241,6 @@ class TargetPreservingBackboneBlock(nn.Module):
             nn.Linear(dim, dim, bias=True),
         )
 
-        # FFN
         self.ffn = nn.Sequential(
             nn.Linear(dim, hidden_dim, bias=True),
             _build_activation(act_layer),
@@ -215,7 +249,6 @@ class TargetPreservingBackboneBlock(nn.Module):
             nn.Dropout(drop),
         )
 
-        # output target correction heads
         self.output_target_proj = nn.Sequential(
             nn.Linear(dim, dim, bias=True),
             _build_activation(act_layer),
@@ -236,6 +269,17 @@ class TargetPreservingBackboneBlock(nn.Module):
         self.gamma_target = nn.Parameter(torch.ones(1))
         self.gamma_bg = nn.Parameter(torch.ones(1))
         self.gamma_ffn = nn.Parameter(torch.ones(1))
+
+        self.state_interpolator = TargetAwareInterpolator(
+            target_gain=self.state_update_gain,
+            background_gain=0.02,
+            max_alpha=0.45,
+        )
+        self.ffn_interpolator = TargetAwareInterpolator(
+            target_gain=self.ffn_update_gain,
+            background_gain=0.03,
+            max_alpha=0.60,
+        )
 
     def _build_target_prior(
         self,
@@ -291,7 +335,7 @@ class TargetPreservingBackboneBlock(nn.Module):
         x_in = x
         x_norm = self.norm_x(x)
 
-        # 1) priors
+        # priors
         target_prior_raw, target_prior = self._build_target_prior(
             x_norm=x_norm,
             tgsn_prior=tgsn_prior,
@@ -309,7 +353,7 @@ class TargetPreservingBackboneBlock(nn.Module):
         target_route = target_weight / denom
         background_route = background_weight / denom
 
-        # 2) state update
+        # state update
         if h_prev is None:
             h_prev = x.new_zeros(B, N, self.state_dim)
         else:
@@ -330,21 +374,26 @@ class TargetPreservingBackboneBlock(nn.Module):
 
         if self.use_prior_gated_state_update:
             target_scale = self.prior_gated_state_min_scale + (1.0 - self.prior_gated_state_min_scale) * target_route
-            background_scale = 1.0 - 0.85 * background_route
-            direction_scale = target_scale * background_scale
-            delta_h = raw_delta_h * direction_scale
+            background_scale = 1.0 - 0.90 * background_route
+            delta_h = raw_delta_h * target_scale * background_scale
         else:
             delta_h = raw_delta_h
 
         h_next = h_prev + delta_h
         state_delta = self.state_out_proj(h_next - h_prev)
 
-        x_state = (
-            self.state_residual_keep_ratio * x_in
-            + self.gamma_state * self.state_update_gain * target_route * state_delta
+        state_candidate_feat = self.state_residual_keep_ratio * x_in + self.gamma_state * state_delta
+        x_state, alpha_state = self.state_interpolator(
+            base=self.state_residual_keep_ratio * x_in,
+            candidate=state_candidate_feat,
+            target_route=target_route,
+            background_route=background_route,
         )
 
-        # 3) target enhance / background suppress
+        # stronger direct background suppression
+        x_state = x_state * (1.0 - 0.35 * background_route)
+
+        # target enhance / background suppress
         x_mid = self.norm_mid(x_state)
 
         target_feat = self.target_proj(x_mid)
@@ -356,9 +405,9 @@ class TargetPreservingBackboneBlock(nn.Module):
         background_gate = (background_gate * self.residual_gate_scale).clamp(0.0, 1.0)
 
         x_target = x_state + self.gamma_target * self.target_gain * target_gate * target_route * target_feat
-        x_bg_supp = x_target - self.gamma_bg * self.background_suppress_gain * background_gate * background_route * background_feat
+        x_bg_supp = x_target - self.gamma_bg * (self.background_suppress_gain + 0.08) * background_gate * background_route * background_feat
 
-        # 4) prototype alignment + anchor
+        # prototype alignment + anchor
         proto = (x_bg_supp * target_prior).sum(dim=1, keepdim=True) / (target_prior.sum(dim=1, keepdim=True) + 1e-6)
         proto = F.normalize(proto, dim=-1)
 
@@ -370,66 +419,65 @@ class TargetPreservingBackboneBlock(nn.Module):
             x_bg_supp = x_bg_supp + self.target_residual_anchor_gain * target_route * (x_in - x_bg_supp)
 
         x_bg_supp = self.min_token_keep_ratio * x_in + (1.0 - self.min_token_keep_ratio) * x_bg_supp
+        x_bg_supp = x_bg_supp * (1.0 - 0.40 * background_route)
 
-        # 5) FFN
+        # FFN
         x_ffn_in = self.norm_out(x_bg_supp)
         x_ffn_delta = self.ffn(x_ffn_in)
 
         if self.use_target_masked_ffn:
             ffn_target_scale = (1.0 - self.target_masked_ffn_gain) + self.target_masked_ffn_gain * target_route
-            ffn_background_scale = 1.0 - 0.75 * background_route
-            ffn_scale = ffn_target_scale * ffn_background_scale
-            x_ffn_delta = x_ffn_delta * ffn_scale
+            ffn_background_scale = 1.0 - 0.90 * background_route
+            x_ffn_delta = x_ffn_delta * ffn_target_scale * ffn_background_scale
 
-        x_pre_out = x_bg_supp + self.gamma_ffn * self.ffn_update_gain * x_ffn_delta
+        ffn_candidate = x_bg_supp + self.gamma_ffn * x_ffn_delta
+        x_pre_out, alpha_ffn = self.ffn_interpolator(
+            base=x_bg_supp,
+            candidate=ffn_candidate,
+            target_route=target_route,
+            background_route=background_route,
+        )
 
-        # 6) stronger output correction
+        x_pre_out = x_pre_out * (1.0 - 0.55 * background_route)
+
+        # output correction
         x_corr = self.norm_corr(x_pre_out)
 
         out_target_feat = self.output_target_proj(x_corr)
         out_target_gate = torch.sigmoid(self.output_target_gate(x_corr))
         out_background_gate = torch.sigmoid(self.output_background_gate(x_corr))
 
+        learned_target_ref = out_target_gate * out_target_feat
+        stable_target_ref = (
+            self.output_input_mix_gain * x_in
+            + self.output_proto_mix_gain * proto
+            + self.output_feat_mix_gain * learned_target_ref
+        )
+
         x_out = x_pre_out
 
         if self.use_output_target_correction:
-            # learned target proposal
-            learned_target_ref = out_target_gate * out_target_feat
-
-            # stable reference = input + prototype + weak learned feature
-            stable_target_ref = (
-                self.output_input_mix_gain * x_in
-                + self.output_proto_mix_gain * proto
-                + self.output_feat_mix_gain * learned_target_ref
-            )
-
-            # direct target pull
             alpha_t = (self.output_target_gain * target_route).clamp(0.0, 1.0)
             x_out = x_out + alpha_t * (stable_target_ref - x_out)
 
-            # extra prototype pull only on strong target tokens
-            alpha_p = (self.output_proto_align_gain * target_route).clamp(0.0, 0.75)
+            alpha_p = (self.output_proto_align_gain * target_route).clamp(0.0, 0.90)
             x_out = x_out + alpha_p * (proto - x_out)
 
-            # explicit background vector suppression
             bg_vec = out_background_gate * x_corr
-            alpha_bg_vec = (
-                self.output_bg_vector_suppress_gain * background_route
-            ).clamp(0.0, 0.50)
+            alpha_bg_vec = (self.output_bg_vector_suppress_gain * background_route).clamp(0.0, 0.70)
             x_out = x_out - alpha_bg_vec * bg_vec
 
-            # multiplicative damping for background tokens
+            x_out = x_out * (1.0 - 0.55 * background_route)
+
             bg_scale = (
                 1.0 - self.output_background_suppress_gain * background_route * out_background_gate
-            ).clamp(0.70, 1.0)
+            ).clamp(0.35, 1.0)
             x_out = x_out * bg_scale
 
-            # anchor back to original TGSN-preserved input
-            alpha_a = (self.output_anchor_gain * target_route).clamp(0.0, 0.75)
+            alpha_a = (self.output_anchor_gain * target_route).clamp(0.0, 0.90)
             x_out = x_out + alpha_a * (x_in - x_out)
 
-            # final hard anchor for target tokens
-            alpha_h = (self.output_hard_anchor_gain * target_route).clamp(0.0, 0.90)
+            alpha_h = (self.output_hard_anchor_gain * target_route).clamp(0.0, 0.98)
             hard_ref = 0.5 * x_in + 0.5 * proto
             x_out = x_out + alpha_h * (hard_ref - x_out)
 
@@ -459,8 +507,12 @@ class TargetPreservingBackboneBlock(nn.Module):
                 "out_background_gate": out_background_gate,
                 "learned_target_ref": learned_target_ref,
                 "stable_target_ref": stable_target_ref,
+                "x_state": x_state,
+                "x_bg_supp": x_bg_supp,
                 "x_pre_out": x_pre_out,
                 "x_out": x_out,
+                "alpha_state": alpha_state,
+                "alpha_ffn": alpha_ffn,
             }
             return x_out, h_next, aux
 
@@ -469,9 +521,7 @@ class TargetPreservingBackboneBlock(nn.Module):
 
 class SASMBackbone(nn.Module):
     """
-    Strong target-preserving SASM backbone.
-    Interface matches smtrack_sair.py:
-      forward(x, h_prev_list=None, tgsn_prior=None, return_aux=False)
+    Target-preserving SASM backbone with interpolation updates.
     """
 
     def __init__(
@@ -501,14 +551,14 @@ class SASMBackbone(nn.Module):
         residual_gate_scale: float = 1.0,
 
         target_gain: float = 0.04,
-        background_suppress_gain: float = 0.00,
+        background_suppress_gain: float = 0.01,
         prototype_align_gain: float = 0.03,
 
         min_token_keep_ratio: float = 0.97,
         state_residual_keep_ratio: float = 0.97,
 
-        state_update_gain: float = 0.02,
-        ffn_update_gain: float = 0.01,
+        state_update_gain: float = 0.18,
+        ffn_update_gain: float = 0.25,
 
         use_target_residual_anchor: bool = True,
         target_residual_anchor_gain: float = 0.40,
@@ -517,20 +567,20 @@ class SASMBackbone(nn.Module):
         prior_gated_state_min_scale: float = 0.25,
 
         use_target_masked_ffn: bool = True,
-        target_masked_ffn_gain: float = 0.10,
+        target_masked_ffn_gain: float = 0.12,
 
         prototype_align_residual: bool = True,
 
         use_output_target_correction: bool = True,
-        output_target_gain: float = 0.20,
-        output_background_suppress_gain: float = 0.05,
-        output_anchor_gain: float = 0.20,
-        output_proto_align_gain: float = 0.20,
+        output_target_gain: float = 0.35,
+        output_background_suppress_gain: float = 0.10,
+        output_anchor_gain: float = 0.30,
+        output_proto_align_gain: float = 0.30,
 
         output_input_mix_gain: float = 0.70,
         output_proto_mix_gain: float = 0.80,
         output_feat_mix_gain: float = 0.20,
-        output_hard_anchor_gain: float = 0.35,
+        output_hard_anchor_gain: float = 0.50,
         output_bg_vector_suppress_gain: float = 0.10,
     ) -> None:
         super().__init__()
@@ -540,7 +590,7 @@ class SASMBackbone(nn.Module):
         self.state_dim = int(state_dim)
 
         print(
-            "[Backbone] strong target-preserving redesign | "
+            "[Backbone] interpolation-replacement redesign | "
             f"state_gain={state_update_gain:.4f} | "
             f"target_gain={target_gain:.4f} | "
             f"ffn_gain={ffn_update_gain:.4f} | "
@@ -711,14 +761,14 @@ def build_sasm_backbone_from_config(cfg) -> SASMBackbone:
         residual_gate_scale=getattr(cfg.model, "backbone_residual_gate_scale", 1.0),
 
         target_gain=getattr(cfg.model, "backbone_target_gain", 0.04),
-        background_suppress_gain=getattr(cfg.model, "backbone_background_suppress_gain", 0.00),
+        background_suppress_gain=getattr(cfg.model, "backbone_background_suppress_gain", 0.01),
         prototype_align_gain=getattr(cfg.model, "backbone_prototype_align_gain", 0.03),
 
         min_token_keep_ratio=getattr(cfg.model, "backbone_min_token_keep_ratio", 0.97),
         state_residual_keep_ratio=getattr(cfg.model, "backbone_state_residual_keep_ratio", 0.97),
 
-        state_update_gain=getattr(cfg.model, "backbone_state_update_gain", 0.02),
-        ffn_update_gain=getattr(cfg.model, "backbone_ffn_update_gain", 0.01),
+        state_update_gain=getattr(cfg.model, "backbone_state_update_gain", 0.18),
+        ffn_update_gain=getattr(cfg.model, "backbone_ffn_update_gain", 0.25),
 
         use_target_residual_anchor=getattr(cfg.model, "backbone_use_target_residual_anchor", True),
         target_residual_anchor_gain=getattr(cfg.model, "backbone_target_residual_anchor_gain", 0.40),
@@ -727,20 +777,20 @@ def build_sasm_backbone_from_config(cfg) -> SASMBackbone:
         prior_gated_state_min_scale=getattr(cfg.model, "backbone_prior_gated_state_min_scale", 0.25),
 
         use_target_masked_ffn=getattr(cfg.model, "backbone_use_target_masked_ffn", True),
-        target_masked_ffn_gain=getattr(cfg.model, "backbone_target_masked_ffn_gain", 0.10),
+        target_masked_ffn_gain=getattr(cfg.model, "backbone_target_masked_ffn_gain", 0.12),
 
         prototype_align_residual=getattr(cfg.model, "backbone_prototype_align_residual", True),
 
         use_output_target_correction=getattr(cfg.model, "backbone_use_output_target_correction", True),
-        output_target_gain=getattr(cfg.model, "backbone_output_target_gain", 0.20),
-        output_background_suppress_gain=getattr(cfg.model, "backbone_output_background_suppress_gain", 0.05),
-        output_anchor_gain=getattr(cfg.model, "backbone_output_anchor_gain", 0.20),
-        output_proto_align_gain=getattr(cfg.model, "backbone_output_proto_align_gain", 0.20),
+        output_target_gain=getattr(cfg.model, "backbone_output_target_gain", 0.35),
+        output_background_suppress_gain=getattr(cfg.model, "backbone_output_background_suppress_gain", 0.10),
+        output_anchor_gain=getattr(cfg.model, "backbone_output_anchor_gain", 0.30),
+        output_proto_align_gain=getattr(cfg.model, "backbone_output_proto_align_gain", 0.30),
 
         output_input_mix_gain=getattr(cfg.model, "backbone_output_input_mix_gain", 0.70),
         output_proto_mix_gain=getattr(cfg.model, "backbone_output_proto_mix_gain", 0.80),
         output_feat_mix_gain=getattr(cfg.model, "backbone_output_feat_mix_gain", 0.20),
-        output_hard_anchor_gain=getattr(cfg.model, "backbone_output_hard_anchor_gain", 0.35),
+        output_hard_anchor_gain=getattr(cfg.model, "backbone_output_hard_anchor_gain", 0.50),
         output_bg_vector_suppress_gain=getattr(cfg.model, "backbone_output_bg_vector_suppress_gain", 0.10),
     )
 

@@ -68,6 +68,16 @@ def normalize_tensor(
     return (x - mean_t) / std_t
 
 
+def denormalize_tensor(
+    x: torch.Tensor,
+    mean: Tuple[float, float, float],
+    std: Tuple[float, float, float],
+) -> torch.Tensor:
+    mean_t = torch.tensor(mean, dtype=x.dtype).view(3, 1, 1)
+    std_t = torch.tensor(std, dtype=x.dtype).view(3, 1, 1)
+    return torch.clamp(x * std_t + mean_t, 0.0, 1.0)
+
+
 # =========================================================
 # File loaders
 # =========================================================
@@ -132,13 +142,28 @@ def xyxy_to_xywh(box: np.ndarray) -> np.ndarray:
     return np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32)
 
 
-def xyxy_to_cxcywh_norm(box_xyxy: np.ndarray, size: int) -> np.ndarray:
+def xyxy_to_cxcywh(box_xyxy: np.ndarray) -> np.ndarray:
     x1, y1, x2, y2 = box_xyxy.astype(np.float32)
-    cx = (x1 + x2) * 0.5 / size
-    cy = (y1 + y2) * 0.5 / size
-    w = (x2 - x1) / size
-    h = (y2 - y1) / size
-    out = np.array([cx, cy, w, h], dtype=np.float32)
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    w = x2 - x1
+    h = y2 - y1
+    return np.array([cx, cy, w, h], dtype=np.float32)
+
+
+def xywh_to_cxcywh(box_xywh: np.ndarray) -> np.ndarray:
+    x, y, w, h = box_xywh.astype(np.float32)
+    return np.array([x + 0.5 * w, y + 0.5 * h, w, h], dtype=np.float32)
+
+
+def xyxy_to_cxcywh_norm(box_xyxy: np.ndarray, size: int) -> np.ndarray:
+    cxcywh = xyxy_to_cxcywh(box_xyxy)
+    cxcywh = cxcywh / float(size)
+    return np.clip(cxcywh.astype(np.float32), 0.0, 1.0)
+
+
+def xyxy_to_xyxy_norm(box_xyxy: np.ndarray, size: int) -> np.ndarray:
+    out = box_xyxy.astype(np.float32) / float(size)
     return np.clip(out, 0.0, 1.0)
 
 
@@ -208,7 +233,7 @@ def compute_motion_difficulty(box1: np.ndarray, box2: np.ndarray) -> float:
 
 
 # =========================================================
-# Crop policy (shared policy basis for train/val/infer)
+# Crop policy
 # =========================================================
 
 def _crop_with_padding(
@@ -499,17 +524,12 @@ class SequenceInfo:
 
 class GOT10KTrackingDataset(Dataset):
     """
-    Complete tracking-oriented dataset.
-
-    Supports:
-      1) Direct template/search/search_bbox generation
-      2) BBox-aware pair transforms
-      3) Crop-policy standardization helpers
-      4) Difficulty-aware sampling from absence/cover/cut/motion
-      5) Pair training + rollout training + debug inspection
-      6) Train-time search_factor jitter
-      7) More realistic temporal template sampling
-      8) target_score supervision signal
+    GOT-10K tracking dataset with:
+      - pair sample for standard tracking forward
+      - rollout sequence for temporal training / debug
+      - explicit template/search GT boxes for TGSN supervision
+      - bbox-aware pair augmentation
+      - TGSN visualization/debug support
     """
 
     def __init__(
@@ -567,21 +587,17 @@ class GOT10KTrackingDataset(Dataset):
         self.max_retry = int(getattr(cfg.data, "max_retry", 20))
         self.verbose_large_image_warning = bool(getattr(cfg.data, "verbose_large_image_warning", True))
 
-        # difficulty-aware sampling
         self.use_difficulty_sampling = bool(getattr(cfg.data, "use_difficulty_sampling", True))
         self.easy_prob = float(getattr(cfg.data, "difficulty_easy_prob", 0.6))
         self.medium_prob = float(getattr(cfg.data, "difficulty_medium_prob", 0.3))
         self.hard_prob = float(getattr(cfg.data, "difficulty_hard_prob", 0.1))
 
-        # search_factor jitter
         self.use_search_factor_jitter = bool(getattr(cfg.data, "use_search_factor_jitter", True))
         self.search_factor_jitter_min = float(getattr(cfg.data, "search_factor_jitter_min", 0.90))
         self.search_factor_jitter_max = float(getattr(cfg.data, "search_factor_jitter_max", 1.20))
 
-        # more realistic temporal template sampling
         self.use_random_template_sampling = bool(getattr(cfg.data, "use_random_template_sampling", True))
 
-        # target score supervision
         self.target_score_min = float(getattr(cfg.data, "target_score_min", 0.10))
         self.target_score_max = float(getattr(cfg.data, "target_score_max", 1.00))
         self.target_score_difficulty_weight = float(getattr(cfg.data, "target_score_difficulty_weight", 0.50))
@@ -603,7 +619,7 @@ class GOT10KTrackingDataset(Dataset):
         if len(self._valid_seq_ids) == 0:
             raise RuntimeError(f"No usable sequences in {self.split_dir}")
 
-        print("[GOT10KTrackingDataset - full tracking structure]")
+        print("[GOT10KTrackingDataset - TGSN ready]")
         print(f"  split                     : {self.split}")
         print(f"  split_dir                 : {self.split_dir}")
         print(f"  sequences                 : {len(self.sequences)}")
@@ -770,11 +786,6 @@ class GOT10KTrackingDataset(Dataset):
         return "hard"
 
     def _sample_template_indices_realistic(self, valid_prefix: List[int], start_pos_valid: int) -> List[int]:
-        """
-        Infer와 더 비슷하게:
-        - 마지막 template는 search 직전 frame
-        - 나머지는 prefix에서 랜덤하게 선택
-        """
         if self.num_templates <= 1:
             return [valid_prefix[start_pos_valid - 1]]
 
@@ -867,6 +878,57 @@ class GOT10KTrackingDataset(Dataset):
         return out
 
     # --------------------------------------------------
+    # Build one cropped frame
+    # --------------------------------------------------
+    def _build_search_frame_entry(
+        self,
+        img: Image.Image,
+        gt_box_xywh: np.ndarray,
+        search_factor_used: float,
+    ) -> Dict[str, Any]:
+        search_crop_raw, search_bbox_xyxy_np, search_crop_info = sample_target(
+            img,
+            gt_box_xywh,
+            search_area_factor=search_factor_used,
+            output_size=self.search_size,
+        )
+
+        search_tensor = self._to_tensor_and_normalize(search_crop_raw)
+
+        search_bbox_xyxy_np = clip_box_xyxy(search_bbox_xyxy_np, self.search_size, self.search_size)
+        search_bbox_cxcywh_norm_np = xyxy_to_cxcywh_norm(search_bbox_xyxy_np, self.search_size)
+        search_bbox_xyxy_norm_np = xyxy_to_xyxy_norm(search_bbox_xyxy_np, self.search_size)
+
+        search_template_crop_raw, search_template_bbox_xyxy_np, search_template_crop_info = sample_target(
+            img,
+            gt_box_xywh,
+            search_area_factor=self.template_factor,
+            output_size=self.template_size,
+        )
+        search_template_tensor = self._to_tensor_and_normalize(search_template_crop_raw)
+
+        search_template_bbox_xyxy_np = clip_box_xyxy(
+            search_template_bbox_xyxy_np, self.template_size, self.template_size
+        )
+        search_template_bbox_cxcywh_norm_np = xyxy_to_cxcywh_norm(
+            search_template_bbox_xyxy_np, self.template_size
+        )
+
+        return {
+            "search_crop_raw": search_crop_raw,
+            "search_tensor": search_tensor,
+            "search_bbox_xyxy_np": search_bbox_xyxy_np,
+            "search_bbox_cxcywh_norm_np": search_bbox_cxcywh_norm_np,
+            "search_bbox_xyxy_norm_np": search_bbox_xyxy_norm_np,
+            "search_crop_info": search_crop_info,
+            "search_template_crop_raw": search_template_crop_raw,
+            "search_template_tensor": search_template_tensor,
+            "search_template_bbox_xyxy_np": search_template_bbox_xyxy_np,
+            "search_template_bbox_cxcywh_norm_np": search_template_bbox_cxcywh_norm_np,
+            "search_template_crop_info": search_template_crop_info,
+        }
+
+    # --------------------------------------------------
     # Main sample builder
     # --------------------------------------------------
     def _build_one_sample(self) -> Dict[str, Any]:
@@ -885,6 +947,8 @@ class GOT10KTrackingDataset(Dataset):
         template_crops_raw: List[Image.Image] = []
         template_tensors: List[torch.Tensor] = []
         template_bbox_xyxy_list: List[np.ndarray] = []
+        template_bbox_list: List[np.ndarray] = []
+        template_bbox_xyxy_norm_list: List[np.ndarray] = []
         template_crop_infos: List[Dict[str, float]] = []
 
         for img, box_xywh in zip(template_imgs, template_boxes_xywh):
@@ -894,9 +958,13 @@ class GOT10KTrackingDataset(Dataset):
                 search_area_factor=self.template_factor,
                 output_size=self.template_size,
             )
+            box_crop_xyxy = clip_box_xyxy(box_crop_xyxy, self.template_size, self.template_size)
+
             template_crops_raw.append(crop)
             template_tensors.append(self._to_tensor_and_normalize(crop))
             template_bbox_xyxy_list.append(box_crop_xyxy)
+            template_bbox_list.append(xyxy_to_cxcywh_norm(box_crop_xyxy, self.template_size))
+            template_bbox_xyxy_norm_list.append(xyxy_to_xyxy_norm(box_crop_xyxy, self.template_size))
             template_crop_infos.append(crop_info)
 
         # --------------------------------------------------
@@ -913,57 +981,65 @@ class GOT10KTrackingDataset(Dataset):
             first_search_img.size[1],
         )
 
-        # search_factor jitter (train only)
         search_factor_used = self.search_factor
         if self.split == "train" and self.use_search_factor_jitter:
             jitter = random.uniform(self.search_factor_jitter_min, self.search_factor_jitter_max)
             search_factor_used = float(self.search_factor * jitter)
 
-        search_crop_raw, search_bbox_xyxy_np, search_crop_info = sample_target(
-            first_search_img,
-            first_search_box_xywh,
-            search_area_factor=search_factor_used,
-            output_size=self.search_size,
+        pair_entry = self._build_search_frame_entry(
+            img=first_search_img,
+            gt_box_xywh=first_search_box_xywh,
+            search_factor_used=search_factor_used,
         )
 
-        # bbox-aware pair transform
         pair_template_img_tf, pair_template_bbox_xyxy_tf, search_crop_tf, search_bbox_xyxy_tf = self.transform(
             pair_template_img,
             pair_template_bbox_xyxy.copy(),
-            search_crop_raw,
-            search_bbox_xyxy_np.copy(),
+            pair_entry["search_crop_raw"],
+            pair_entry["search_bbox_xyxy_np"].copy(),
         )
 
         pair_template_tensor = self._to_tensor_and_normalize(pair_template_img_tf)
         search_tensor = self._to_tensor_and_normalize(search_crop_tf)
 
+        pair_template_bbox_xyxy_tf = clip_box_xyxy(pair_template_bbox_xyxy_tf, self.template_size, self.template_size)
         search_bbox_xyxy_tf = clip_box_xyxy(search_bbox_xyxy_tf, self.search_size, self.search_size)
+
+        template_bbox = torch.tensor(
+            xyxy_to_cxcywh_norm(pair_template_bbox_xyxy_tf, self.template_size),
+            dtype=torch.float32,
+        )
+        template_bbox_xyxy = torch.tensor(pair_template_bbox_xyxy_tf, dtype=torch.float32)
+        template_bbox_xyxy_norm = torch.tensor(
+            xyxy_to_xyxy_norm(pair_template_bbox_xyxy_tf, self.template_size),
+            dtype=torch.float32,
+        )
+
         search_bbox = torch.tensor(
             xyxy_to_cxcywh_norm(search_bbox_xyxy_tf, self.search_size),
             dtype=torch.float32,
         )
         search_bbox_xyxy = torch.tensor(search_bbox_xyxy_tf, dtype=torch.float32)
+        search_bbox_xyxy_norm = torch.tensor(
+            xyxy_to_xyxy_norm(search_bbox_xyxy_tf, self.search_size),
+            dtype=torch.float32,
+        )
 
-        # target score supervision
         raw_target_score = 1.0 - self.target_score_difficulty_weight * float(difficulty_score)
         raw_target_score = float(np.clip(raw_target_score, self.target_score_min, self.target_score_max))
         target_score = torch.tensor([raw_target_score], dtype=torch.float32)
 
-        # template tensor memory for model
         if self.num_templates == 1:
             template_tensor = template_tensors[0]
-        else:
-            template_tensor = torch.stack(template_tensors, dim=0)
-
-        template_bbox_xyxy_tensor = torch.tensor(
-            np.stack(template_bbox_xyxy_list, axis=0), dtype=torch.float32
-        )
-
-        if self.num_templates == 1:
-            template_bbox_xyxy_out = template_bbox_xyxy_tensor[0]
+            template_bbox_seq = torch.tensor(template_bbox_list[0], dtype=torch.float32)
+            template_bbox_xyxy_seq = torch.tensor(template_bbox_xyxy_list[0], dtype=torch.float32)
+            template_bbox_xyxy_norm_seq = torch.tensor(template_bbox_xyxy_norm_list[0], dtype=torch.float32)
             template_index_out = torch.tensor(template_indices[0], dtype=torch.long)
         else:
-            template_bbox_xyxy_out = template_bbox_xyxy_tensor
+            template_tensor = torch.stack(template_tensors, dim=0)
+            template_bbox_seq = torch.tensor(np.stack(template_bbox_list, axis=0), dtype=torch.float32)
+            template_bbox_xyxy_seq = torch.tensor(np.stack(template_bbox_xyxy_list, axis=0), dtype=torch.float32)
+            template_bbox_xyxy_norm_seq = torch.tensor(np.stack(template_bbox_xyxy_norm_list, axis=0), dtype=torch.float32)
             template_index_out = torch.tensor(template_indices, dtype=torch.long)
 
         # --------------------------------------------------
@@ -971,13 +1047,65 @@ class GOT10KTrackingDataset(Dataset):
         # --------------------------------------------------
         init_box_xywh = template_boxes_xywh[-1].copy()
 
+        search_seq_tensors = []
+        search_bbox_seq = []
+        search_bbox_xyxy_seq = []
+        search_bbox_xyxy_norm_seq = []
+
+        search_template_seq_tensors = []
+        search_template_bbox_seq = []
+        search_template_bbox_xyxy_seq = []
+        search_template_bbox_xyxy_norm_seq = []
+
         search_gt_bbox_xywh_seq = []
         search_gt_bbox_xyxy_seq = []
-        for i in search_indices:
-            img = self._load_image(seq.image_paths[i])
-            gt_box = clip_box_xywh(seq.gt[i].copy(), img.size[0], img.size[1])
-            search_gt_bbox_xywh_seq.append(gt_box)
-            search_gt_bbox_xyxy_seq.append(xywh_to_xyxy(gt_box))
+        search_crop_infos = []
+        search_template_crop_infos = []
+
+        for idx in search_indices:
+            img = self._load_image(seq.image_paths[idx])
+            gt_box_xywh = clip_box_xywh(seq.gt[idx].copy(), img.size[0], img.size[1])
+
+            entry = self._build_search_frame_entry(
+                img=img,
+                gt_box_xywh=gt_box_xywh,
+                search_factor_used=search_factor_used,
+            )
+
+            search_seq_tensors.append(entry["search_tensor"])
+            search_bbox_seq.append(entry["search_bbox_cxcywh_norm_np"])
+            search_bbox_xyxy_seq.append(entry["search_bbox_xyxy_np"])
+            search_bbox_xyxy_norm_seq.append(entry["search_bbox_xyxy_norm_np"])
+
+            search_template_seq_tensors.append(entry["search_template_tensor"])
+            search_template_bbox_seq.append(entry["search_template_bbox_cxcywh_norm_np"])
+            search_template_bbox_xyxy_seq.append(entry["search_template_bbox_xyxy_np"])
+            search_template_bbox_xyxy_norm_seq.append(
+                xyxy_to_xyxy_norm(entry["search_template_bbox_xyxy_np"], self.template_size)
+            )
+
+            search_gt_bbox_xywh_seq.append(gt_box_xywh)
+            search_gt_bbox_xyxy_seq.append(xywh_to_xyxy(gt_box_xywh))
+            search_crop_infos.append(entry["search_crop_info"])
+            search_template_crop_infos.append(entry["search_template_crop_info"])
+
+        search_seq = torch.stack(search_seq_tensors, dim=0)  # [T,3,Hs,Ws]
+        search_bbox_seq = torch.tensor(np.stack(search_bbox_seq, axis=0), dtype=torch.float32)  # [T,4]
+        search_bbox_xyxy_seq = torch.tensor(np.stack(search_bbox_xyxy_seq, axis=0), dtype=torch.float32)  # [T,4]
+        search_bbox_xyxy_norm_seq = torch.tensor(
+            np.stack(search_bbox_xyxy_norm_seq, axis=0), dtype=torch.float32
+        )  # [T,4]
+
+        search_template_seq = torch.stack(search_template_seq_tensors, dim=0)  # [T,3,Ht,Wt]
+        search_template_bbox_seq = torch.tensor(
+            np.stack(search_template_bbox_seq, axis=0), dtype=torch.float32
+        )  # [T,4]
+        search_template_bbox_xyxy_seq = torch.tensor(
+            np.stack(search_template_bbox_xyxy_seq, axis=0), dtype=torch.float32
+        )  # [T,4]
+        search_template_bbox_xyxy_norm_seq = torch.tensor(
+            np.stack(search_template_bbox_xyxy_norm_seq, axis=0), dtype=torch.float32
+        )  # [T,4]
 
         valid_seq = torch.ones((self.sequence_length, 1), dtype=torch.float32)
 
@@ -994,24 +1122,32 @@ class GOT10KTrackingDataset(Dataset):
             dtype=torch.float32,
         )
 
-        difficulty_seq = []
+        difficulty_seq_vals = []
         prev_idx = template_indices[-1]
         for idx in search_indices:
-            difficulty_seq.append(self._compute_frame_difficulty(seq, prev_idx, idx))
+            difficulty_seq_vals.append(self._compute_frame_difficulty(seq, prev_idx, idx))
             prev_idx = idx
-        difficulty_seq = torch.tensor(np.array(difficulty_seq, dtype=np.float32).reshape(-1, 1), dtype=torch.float32)
+        difficulty_seq = torch.tensor(
+            np.array(difficulty_seq_vals, dtype=np.float32).reshape(-1, 1),
+            dtype=torch.float32,
+        )
 
         debug_info = {
             "pair_template_frame_index": int(template_indices[-1]),
             "pair_search_frame_index": int(first_search_idx),
-            "template_indices_mode": "random_temporal" if (self.split == "train" and self.use_random_template_sampling) else "sequential",
+            "template_indices_mode": (
+                "random_temporal" if (self.split == "train" and self.use_random_template_sampling)
+                else "sequential"
+            ),
             "template_crop_infos": template_crop_infos,
-            "search_crop_info": search_crop_info,
+            "search_crop_infos": search_crop_infos,
+            "search_template_crop_infos": search_template_crop_infos,
             "search_factor_base": float(self.search_factor),
             "search_factor_used": float(search_factor_used),
-            "search_bbox_xyxy_np_before_transform": search_bbox_xyxy_np.tolist(),
             "search_bbox_xyxy_np_after_transform": search_bbox_xyxy_tf.tolist(),
             "search_bbox_cxcywh_norm_np": xyxy_to_cxcywh_norm(search_bbox_xyxy_tf, self.search_size).tolist(),
+            "template_bbox_xyxy_np_after_transform": pair_template_bbox_xyxy_tf.tolist(),
+            "template_bbox_cxcywh_norm_np": xyxy_to_cxcywh_norm(pair_template_bbox_xyxy_tf, self.template_size).tolist(),
             "difficulty_bucket": difficulty_bucket,
             "difficulty_score": float(difficulty_score),
             "target_score": float(raw_target_score),
@@ -1019,18 +1155,35 @@ class GOT10KTrackingDataset(Dataset):
 
         sample = {
             # ==================================================
-            # pair-style tracking outputs
+            # pair-style outputs
             # ==================================================
-            "template": template_tensor,                     # [3,Ht,Wt] or [Tt,3,Ht,Wt]
-            "search": search_tensor,                        # [3,Hs,Ws]
-            "search_bbox": search_bbox,                     # [4] cxcywh normalized
-            "search_bbox_xyxy": search_bbox_xyxy,           # [4] xyxy pixel in crop
-            "target_score": target_score,                   # [1]
+            "template": template_tensor,                         # [3,Ht,Wt] or [Nt,3,Ht,Wt]
+            "search": search_tensor,                            # [3,Hs,Ws]
+
+            "template_bbox": template_bbox,                     # [4] cxcywh norm for pair template
+            "template_bbox_xyxy": template_bbox_xyxy,           # [4] xyxy pixel in template crop
+            "template_bbox_xyxy_norm": template_bbox_xyxy_norm, # [4] xyxy norm in template crop
+
+            "search_bbox": search_bbox,                         # [4] cxcywh norm
+            "search_bbox_xyxy": search_bbox_xyxy,               # [4] xyxy pixel in search crop
+            "search_bbox_xyxy_norm": search_bbox_xyxy_norm,     # [4] xyxy norm
+
+            "target_score": target_score,                       # [1]
             "valid": torch.tensor([1.0], dtype=torch.float32),
 
             # ==================================================
-            # rollout / infer-consistent outputs
+            # rollout / temporal outputs
             # ==================================================
+            "search_seq": search_seq,                                   # [T,3,Hs,Ws]
+            "search_bbox_seq": search_bbox_seq,                         # [T,4] cxcywh norm
+            "search_bbox_xyxy_seq": search_bbox_xyxy_seq,               # [T,4] pixel
+            "search_bbox_xyxy_norm_seq": search_bbox_xyxy_norm_seq,     # [T,4] norm
+
+            "search_template_seq": search_template_seq,                         # [T,3,Ht,Wt]
+            "search_template_bbox_seq": search_template_bbox_seq,               # [T,4]
+            "search_template_bbox_xyxy_seq": search_template_bbox_xyxy_seq,     # [T,4]
+            "search_template_bbox_xyxy_norm_seq": search_template_bbox_xyxy_norm_seq,  # [T,4]
+
             "init_box_xywh": torch.tensor(init_box_xywh, dtype=torch.float32),
             "search_gt_bbox_xywh_seq": torch.tensor(np.stack(search_gt_bbox_xywh_seq, axis=0), dtype=torch.float32),
             "search_gt_bbox_xyxy_seq": torch.tensor(np.stack(search_gt_bbox_xyxy_seq, axis=0), dtype=torch.float32),
@@ -1038,13 +1191,15 @@ class GOT10KTrackingDataset(Dataset):
             "search_image_paths_str": "\n".join([seq.image_paths[i] for i in search_indices]),
 
             # ==================================================
-            # sequence meta
+            # template memory metadata
             # ==================================================
             "template_index": template_index_out,
-            "search_indices": torch.tensor(search_indices, dtype=torch.long),
             "template_indices": torch.tensor(template_indices, dtype=torch.long),
+            "search_indices": torch.tensor(search_indices, dtype=torch.long),
+            "template_bbox_seq": template_bbox_seq,
+            "template_bbox_xyxy_seq": template_bbox_xyxy_seq,
+            "template_bbox_xyxy_norm_seq": template_bbox_xyxy_norm_seq,
             "sequence_name": seq.name,
-            "template_bbox_xyxy": template_bbox_xyxy_out,
 
             # ==================================================
             # label / difficulty signals
@@ -1057,16 +1212,34 @@ class GOT10KTrackingDataset(Dataset):
             "difficulty_score": torch.tensor([difficulty_score], dtype=torch.float32),
 
             # ==================================================
-            # explicit debug fields
+            # explicit debug fields for TGSN verification
             # ==================================================
             "debug_pair_template": pair_template_tensor,
             "debug_pair_search": search_tensor.clone(),
+            "debug_template_bbox_xyxy": template_bbox_xyxy.clone(),
+            "debug_template_bbox": template_bbox.clone(),
             "debug_search_bbox_xyxy": search_bbox_xyxy.clone(),
             "debug_search_bbox": search_bbox.clone(),
             "debug_target_score": target_score.clone(),
-            "debug_template_last_bbox_xyxy": torch.tensor(pair_template_bbox_xyxy_tf, dtype=torch.float32),
-            "debug_pair_template_vis": pil_to_tensor(self._draw_box_on_crop(pair_template_img_tf, pair_template_bbox_xyxy_tf)),
-            "debug_pair_search_vis": pil_to_tensor(self._draw_box_on_crop(search_crop_tf, search_bbox_xyxy_tf)),
+
+            "debug_pair_template_vis": pil_to_tensor(
+                self._draw_box_on_crop(pair_template_img_tf, pair_template_bbox_xyxy_tf)
+            ),
+            "debug_pair_search_vis": pil_to_tensor(
+                self._draw_box_on_crop(search_crop_tf, search_bbox_xyxy_tf)
+            ),
+
+            "debug_search_seq_vis": torch.stack(
+                [
+                    pil_to_tensor(self._draw_box_on_crop(
+                        search_crop_infos[t]["output_size"] and
+                        search_seq_tensors[t].new_zeros(1)  # dummy to keep lint quiet
+                    ))
+                    for t in range(0)
+                ],
+                dim=0,
+            ) if False else torch.empty(0),
+
             "debug_info": debug_info,
         }
 
@@ -1102,10 +1275,8 @@ if __name__ == "__main__":
 
     print("\n=== tracking_dataset.py sanity check ===")
 
-    # 1) no-transform dataset
     dataset_plain = GOT10KTrackingDataset(cfg, split="train", transform=None, normalize=True)
 
-    # 2) bbox-aware transform dataset
     dataset_tf = GOT10KTrackingDataset(
         cfg,
         split="train",
@@ -1137,16 +1308,11 @@ if __name__ == "__main__":
             sample_dir = os.path.join(save_dir, f"{prefix}_{i:02d}")
             os.makedirs(sample_dir, exist_ok=True)
 
-            # save visualized crops (bbox drawn)
             save_tensor_image_chw(sample["debug_pair_template_vis"], os.path.join(sample_dir, "template_vis.png"))
             save_tensor_image_chw(sample["debug_pair_search_vis"], os.path.join(sample_dir, "search_vis.png"))
 
-            # also save normalized tensors just for reference
-            # de-normalization preview
             def denorm(x):
-                mean = torch.tensor(cfg.data.mean, dtype=x.dtype).view(3, 1, 1)
-                std = torch.tensor(cfg.data.std, dtype=x.dtype).view(3, 1, 1)
-                return torch.clamp(x * std + mean, 0.0, 1.0)
+                return denormalize_tensor(x, cfg.data.mean, cfg.data.std)
 
             save_tensor_image_chw(denorm(sample["debug_pair_template"]), os.path.join(sample_dir, "template_raw.png"))
             save_tensor_image_chw(denorm(sample["debug_pair_search"]), os.path.join(sample_dir, "search_raw.png"))
@@ -1157,6 +1323,8 @@ if __name__ == "__main__":
                 "pair_search_frame_index": srch_idx,
                 "template_indices": sample["template_indices"].tolist(),
                 "search_indices": sample["search_indices"].tolist(),
+                "template_bbox_xyxy": sample["debug_template_bbox_xyxy"].tolist(),
+                "template_bbox_cxcywh_norm": sample["debug_template_bbox"].tolist(),
                 "search_bbox_xyxy": sample["debug_search_bbox_xyxy"].tolist(),
                 "search_bbox_cxcywh_norm": sample["debug_search_bbox"].tolist(),
                 "difficulty_bucket": difficulty_bucket,
@@ -1176,25 +1344,23 @@ if __name__ == "__main__":
                 f"target_score={target_score:.3f}"
             )
 
-    # plain crop check
     save_debug_samples(dataset_plain, prefix="plain", num_samples=5)
-
-    # transform + bbox consistency check
     save_debug_samples(dataset_tf, prefix="aug", num_samples=10)
 
     print(f"\nSaved debug samples to: {save_dir}")
 
-    # batch sanity
     loader = DataLoader(dataset_plain, batch_size=2, shuffle=False, num_workers=0)
     batch = next(iter(loader))
 
     print("\nBatch")
-    print("  template shape           :", tuple(batch["template"].shape))
-    print("  search shape             :", tuple(batch["search"].shape))
-    print("  search_bbox shape        :", tuple(batch["search_bbox"].shape))
-    print("  target_score shape       :", tuple(batch["target_score"].shape))
-    print("  init_box_xywh shape      :", tuple(batch["init_box_xywh"].shape))
-    print("  search_gt_bbox_xywh_seq  :", tuple(batch["search_gt_bbox_xywh_seq"].shape))
-    print("  valid_seq                :", tuple(batch["valid_seq"].shape))
-    print("  difficulty_seq           :", tuple(batch["difficulty_seq"].shape))
-    print("PASS: tracking_dataset full structure looks correct")
+    print("  template shape                     :", tuple(batch["template"].shape))
+    print("  search shape                       :", tuple(batch["search"].shape))
+    print("  template_bbox shape                :", tuple(batch["template_bbox"].shape))
+    print("  search_bbox shape                  :", tuple(batch["search_bbox"].shape))
+    print("  search_seq shape                   :", tuple(batch["search_seq"].shape))
+    print("  search_bbox_seq shape              :", tuple(batch["search_bbox_seq"].shape))
+    print("  search_template_seq shape          :", tuple(batch["search_template_seq"].shape))
+    print("  search_template_bbox_seq shape     :", tuple(batch["search_template_bbox_seq"].shape))
+    print("  target_score shape                 :", tuple(batch["target_score"].shape))
+    print("  valid_seq shape                    :", tuple(batch["valid_seq"].shape))
+    print("PASS: tracking_dataset TGSN-ready structure looks correct")

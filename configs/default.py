@@ -2,6 +2,10 @@ from dataclasses import dataclass, asdict, field
 from typing import Any, Dict, Tuple, Optional
 
 
+# =========================================================
+# Model
+# =========================================================
+
 @dataclass
 class ModelConfig:
     image_size: int = 256
@@ -19,9 +23,12 @@ class ModelConfig:
     drop_rate: float = 0.0
     drop_path_rate: float = 0.1
 
+    # --------------------------------------------------
+    # Main ablations
+    # --------------------------------------------------
     use_tgsn: bool = True
     use_sa_assm: bool = False
-    use_air: bool = True
+    use_air: bool = False
 
     # --------------------------------------------------
     # Recovery Head
@@ -32,13 +39,44 @@ class ModelConfig:
     recovery_head_act: str = "gelu"
     recovery_head_dropout: float = 0.0
 
+    # --------------------------------------------------
+    # TGSN
+    # --------------------------------------------------
     tgsn_topk: int = 8
     tgsn_temp: float = 1.0
+    tgsn_hidden_dim: int = 256
+    tgsn_attn_sharpen: float = 0.4
+    tgsn_use_gate: bool = True
 
+    # new tracking-aware settings
+    tgsn_box_format: str = "cxcywh"
+    use_gt_template_prototype: bool = True
+
+    # stabilized defaults
+    tgsn_gamma_init: float = 0.05
+    tgsn_gate_scale: float = 2.0
+    tgsn_gate_power: float = 1.0
+    tgsn_context_gain: float = 0.25
+    tgsn_token_energy_suppress: bool = True
+    tgsn_energy_min_denom: float = 1.0
+    tgsn_center_bias: float = 1.0
+    tgsn_score_center_bias: float = 0.0
+    tgsn_template_center_bias: float = 0.3
+    tgsn_score_scale_init: float = 8.0
+    tgsn_bg_proto_weight: float = 0.35
+    tgsn_sim_blend: float = 0.2
+    tgsn_bg_blend: float = 0.7
+
+    # --------------------------------------------------
+    # SA-ASSM
+    # --------------------------------------------------
     sa_assm_state_dim: int = 256
     sa_assm_num_tokens: int = 16
     sa_assm_expand_ratio: float = 2.0
 
+    # --------------------------------------------------
+    # AIR
+    # --------------------------------------------------
     air_hidden_dim: int = 128
     air_dropout: float = 0.0
     air_prior_floor: float = 0.10
@@ -51,6 +89,9 @@ class ModelConfig:
     air_keep_x_ratio: float = 0.20
     air_ffn_gain: float = 0.02
 
+    # --------------------------------------------------
+    # BBox Head
+    # --------------------------------------------------
     bbox_head_dim: int = 256
     bbox_head_layers: int = 3
 
@@ -92,7 +133,6 @@ class ModelConfig:
     backbone_state_gate_scale: float = 1.0
     backbone_residual_gate_scale: float = 1.0
 
-    # target preservation / update strength
     backbone_target_gain: float = 0.04
     backbone_background_suppress_gain: float = 0.01
     backbone_prototype_align_gain: float = 0.03
@@ -101,18 +141,18 @@ class ModelConfig:
     backbone_min_token_keep_ratio: float = 0.97
     backbone_state_residual_keep_ratio: float = 0.97
 
-    backbone_state_update_gain: float = 0.02
-    backbone_ffn_update_gain: float = 0.01
+    backbone_state_update_gain: float = 0.01
+    backbone_ffn_update_gain: float = 0.005
 
     backbone_state_apply_threshold: float = 0.60
     backbone_target_enhance_threshold: float = 0.50
 
     # output correction
     backbone_use_output_target_correction: bool = True
-    backbone_output_target_gain: float = 0.20
-    backbone_output_background_suppress_gain: float = 0.05
-    backbone_output_anchor_gain: float = 0.20
-    backbone_output_proto_align_gain: float = 0.03
+    backbone_output_target_gain: float = 0.35
+    backbone_output_background_suppress_gain: float = 0.10
+    backbone_output_anchor_gain: float = 0.30
+    backbone_output_proto_align_gain: float = 0.30
 
     # structural preservation switches
     backbone_use_target_residual_anchor: bool = True
@@ -122,8 +162,48 @@ class ModelConfig:
     backbone_prior_gated_state_min_scale: float = 0.25
 
     backbone_use_target_masked_ffn: bool = True
-    backbone_target_masked_ffn_gain: float = 0.08
+    backbone_target_masked_ffn_gain: float = 0.12
 
+    # stronger backbone output stabilization
+    backbone_output_input_mix_gain: float = 0.70
+    backbone_output_proto_mix_gain: float = 0.80
+    backbone_output_feat_mix_gain: float = 0.20
+    backbone_output_hard_anchor_gain: float = 0.50
+    backbone_output_bg_vector_suppress_gain: float = 0.10
+
+    # --------------------------------------------------
+    # Post-backbone refiner
+    # --------------------------------------------------
+    use_post_backbone_refiner: bool = False
+    post_backbone_prior_fusion_alpha: float = 0.55
+    post_backbone_target_gain: float = 0.35
+    post_backbone_anchor_gain: float = 0.45
+    post_backbone_proto_gain: float = 0.35
+    post_backbone_background_suppress_gain: float = 0.12
+    post_backbone_background_scale_gain: float = 0.08
+    post_backbone_token_keep_ratio: float = 0.92
+
+
+# =========================================================
+# Loss
+# =========================================================
+
+@dataclass
+class LossConfig:
+    # main tracking loss weights used by losses/tracking_loss.py
+    cls_weight: float = 1.0
+    l1_weight: float = 5.0
+    giou_weight: float = 2.0
+
+    # TGSN supervision
+    tgsn_gate_weight: float = 0.5
+    tgsn_pos_weight: Optional[float] = None
+    cls_use_quality_target: bool = True
+
+
+# =========================================================
+# Train
+# =========================================================
 
 @dataclass
 class TrainConfig:
@@ -175,7 +255,7 @@ class TrainConfig:
     rollout_grad_through_time: bool = True
 
     # --------------------------------------------------
-    # Main losses
+    # Main losses (legacy / training log compatibility)
     # --------------------------------------------------
     cls_loss_weight: float = 1.0
     score_loss_weight: float = 2.0
@@ -265,6 +345,19 @@ class TrainConfig:
     train_crop_max_aspect_ratio: float = 6.0
     train_crop_center_out_margin_ratio: float = 0.25
 
+    backbone_feature_align_loss_weight: float = 2.0
+    backbone_feature_bg_margin: float = 0.0
+    use_backbone_feature_align_loss: bool = True
+
+    backbone_feature_sep_margin: float = 0.15
+    backbone_feature_target_weight: float = 1.0
+    backbone_feature_bg_weight: float = 1.0
+    backbone_feature_sep_weight: float = 2.0
+
+
+# =========================================================
+# Data
+# =========================================================
 
 @dataclass
 class DataConfig:
@@ -327,6 +420,10 @@ class DataConfig:
     target_score_max: float = 1.00
     target_score_difficulty_weight: float = 0.50
 
+
+# =========================================================
+# Test
+# =========================================================
 
 @dataclass
 class TestConfig:
@@ -396,9 +493,14 @@ class TestConfig:
     recovery_use_when_reject_streak: int = 2
 
 
+# =========================================================
+# Root config
+# =========================================================
+
 @dataclass
 class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
+    loss: LossConfig = field(default_factory=LossConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     data: DataConfig = field(default_factory=DataConfig)
     test: TestConfig = field(default_factory=TestConfig)
@@ -406,11 +508,16 @@ class Config:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "model": asdict(self.model),
+            "loss": asdict(self.loss),
             "train": asdict(self.train),
             "data": asdict(self.data),
             "test": asdict(self.test),
         }
 
+
+# =========================================================
+# Builders
+# =========================================================
 
 def get_config() -> Config:
     cfg = Config()
@@ -427,7 +534,9 @@ def get_config() -> Config:
             cfg.train.temporal_loss_weights = (0.06, 0.08, 0.10, 0.14, 0.18, 0.20, 0.24)
         else:
             uniform_w = 1.0 / float(cfg.train.temporal_unroll)
-            cfg.train.temporal_loss_weights = tuple([uniform_w for _ in range(cfg.train.temporal_unroll)])
+            cfg.train.temporal_loss_weights = tuple(
+                [uniform_w for _ in range(cfg.train.temporal_unroll)]
+            )
 
     return cfg
 
