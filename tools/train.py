@@ -973,7 +973,7 @@ if __name__ == "__main__":
 
 
 # tools/train.py
-
+# stage1 : TGSN warmup (only TGSN is trainable, backbone frozen)
 from __future__ import annotations
 
 import json
