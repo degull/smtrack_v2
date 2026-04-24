@@ -339,5 +339,5 @@ def evaluate(cfg, ckpt: str) -> None:
 
 if __name__ == "__main__":
     cfg = get_config()
-    ckpt = os.path.join(cfg.train.output_dir, cfg.train.exp_name, "checkpoints", "best.pth")
+    ckpt = os.path.join(cfg.train.output_dir, cfg.train.exp_name, "smtrack_sair_tgsn_warmup_1", "latest.pth")
     evaluate(cfg, ckpt)

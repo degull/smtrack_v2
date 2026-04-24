@@ -1,5 +1,3 @@
-# models/tgsn.py
-
 from __future__ import annotations
 import os
 import sys
@@ -45,10 +43,6 @@ def _box_xyxy_to_xyxy(boxes: torch.Tensor) -> torch.Tensor:
 
 
 def _normalize_xyxy_if_needed(boxes_xyxy: torch.Tensor) -> torch.Tensor:
-    """
-    If boxes look like pixel coords, caller should not use this helper.
-    Here we assume incoming boxes are already normalized or clipped to [0,1] later.
-    """
     return boxes_xyxy.clamp(0.0, 1.0)
 
 
@@ -151,7 +145,7 @@ class TGSN(nn.Module):
         box_format: str = "cxcywh",
         template_grid_size: Tuple[int, int] = (8, 8),
         search_grid_size: Tuple[int, int] = (16, 16),
-        gamma_init: float = 0.1,
+        gamma_init: float = 0.01,
         use_gt_template_prototype: bool = True,
         eps: float = 1e-6,
     ) -> None:
@@ -182,7 +176,8 @@ class TGSN(nn.Module):
         )
 
         # scalar semantic gate per token
-        self.gate_bias = nn.Parameter(torch.zeros(1))
+        # start conservative: suppress most tokens first
+        self.gate_bias = nn.Parameter(torch.tensor([-2.0], dtype=torch.float32))
         self.gamma = nn.Parameter(torch.ones(1) * float(gamma_init))
         self.out_drop = nn.Dropout(proj_drop)
 
@@ -307,28 +302,32 @@ class TGSN(nn.Module):
         # --------------------------------------------------
         if self.use_gt_template_prototype:
             p_t = masked_mean(z_t, template_token_mask, eps=self.eps)  # [B,C]
-            prototype_source = "gt_masked_mean"
+            p_t = F.normalize(p_t, dim=-1)  # stronger prototype
+            prototype_source = "gt_masked_mean_norm"
         else:
             p_t = z_t.mean(dim=1)  # [B,C]
-            prototype_source = "full_mean"
+            p_t = F.normalize(p_t, dim=-1)
+            prototype_source = "full_mean_norm"
 
         # --------------------------------------------------
         # (2) Similarity-based scalar gate
-        # g_j = sigmoid( (W_q z_s^j)^T (W_k p_t) / sqrt(d) + b )
+        # cosine-like similarity:
+        # q_j = normalize(W_q z_s^j)
+        # k   = normalize(W_k p_t)
+        # sim = q_j^T k
         # --------------------------------------------------
-        q = self.q_proj(z_s)                       # [B,Ns,C]
-        k = self.k_proj(p_t).unsqueeze(1)         # [B,1,C]
+        q = F.normalize(self.q_proj(z_s), dim=-1)               # [B,Ns,C]
+        k = F.normalize(self.k_proj(p_t), dim=-1).unsqueeze(1) # [B,1,C]
 
-        scale = self.dim ** 0.5
-        sim = (q * k).sum(dim=-1, keepdim=True) / scale   # [B,Ns,1]
-        gate_logits = sim + self.gate_bias                # [B,Ns,1]
-        gate = torch.sigmoid(gate_logits)                 # [B,Ns,1]
+        sim = (q * k).sum(dim=-1, keepdim=True)                # [B,Ns,1], cosine-style
+        gate_logits = sim + self.gate_bias                     # [B,Ns,1]
+        gate = torch.sigmoid(gate_logits)                      # [B,Ns,1]
 
         # --------------------------------------------------
         # (3) Semantic refinement
         # z_hat_j = z_j + gamma * g_j * phi(z_j)
         # --------------------------------------------------
-        phi_out = self.phi(z_s)                           # [B,Ns,C]
+        phi_out = self.phi(z_s)                                # [B,Ns,C]
         phi_out = self.out_drop(phi_out)
 
         refined_search = search_tokens + self.gamma * gate * phi_out
@@ -394,7 +393,7 @@ def build_tgsn_from_config(cfg) -> TGSN:
         box_format=getattr(cfg.model, "tgsn_box_format", "cxcywh"),
         template_grid_size=template_grid,
         search_grid_size=search_grid,
-        gamma_init=float(getattr(cfg.model, "tgsn_gamma_init", 0.1)),
+        gamma_init=float(getattr(cfg.model, "tgsn_gamma_init", 0.01)),
         use_gt_template_prototype=bool(getattr(cfg.model, "use_gt_template_prototype", True)),
     )
 
@@ -409,7 +408,7 @@ if __name__ == "__main__":
         template_size = 128
         search_size = 256
         tgsn_box_format = "cxcywh"
-        tgsn_gamma_init = 0.1
+        tgsn_gamma_init = 0.01
         use_gt_template_prototype = True
 
     class DummyCfg:

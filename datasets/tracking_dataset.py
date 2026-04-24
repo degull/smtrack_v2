@@ -1,4 +1,4 @@
-# datasets/tracking_dataset.py
+""" # datasets/tracking_dataset.py
 
 from __future__ import annotations
 
@@ -523,14 +523,6 @@ class SequenceInfo:
 # =========================================================
 
 class GOT10KTrackingDataset(Dataset):
-    """
-    GOT-10K tracking dataset with:
-      - pair sample for standard tracking forward
-      - rollout sequence for temporal training / debug
-      - explicit template/search GT boxes for TGSN supervision
-      - bbox-aware pair augmentation
-      - TGSN visualization/debug support
-    """
 
     def __init__(
         self,
@@ -1363,4 +1355,547 @@ if __name__ == "__main__":
     print("  search_template_bbox_seq shape     :", tuple(batch["search_template_bbox_seq"].shape))
     print("  target_score shape                 :", tuple(batch["target_score"].shape))
     print("  valid_seq shape                    :", tuple(batch["valid_seq"].shape))
-    print("PASS: tracking_dataset TGSN-ready structure looks correct")
+    print("PASS: tracking_dataset TGSN-ready structure looks correct") """
+
+# datasets/tracking_dataset.py
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import warnings
+import random
+from dataclasses import dataclass
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+import torch
+from PIL import Image, ImageDraw
+from PIL.Image import DecompressionBombWarning
+from torch.utils.data import Dataset
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
+
+
+def ensure_pil_rgb(img: Image.Image) -> Image.Image:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def image_to_numpy_rgb(img: Image.Image) -> np.ndarray:
+    img = ensure_pil_rgb(img)
+    arr = np.array(img, dtype=np.uint8)
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
+        arr = arr[:, :, :3]
+    return arr
+
+
+def pil_to_tensor(img: Image.Image) -> torch.Tensor:
+    img = ensure_pil_rgb(img)
+    arr = np.array(img, dtype=np.float32) / 255.0
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
+        arr = arr[:, :, :3]
+    arr = arr.transpose(2, 0, 1)
+    return torch.from_numpy(arr)
+
+
+def normalize_tensor(
+    x: torch.Tensor,
+    mean: Tuple[float, float, float],
+    std: Tuple[float, float, float],
+) -> torch.Tensor:
+    mean_t = torch.tensor(mean, dtype=x.dtype).view(3, 1, 1)
+    std_t = torch.tensor(std, dtype=x.dtype).view(3, 1, 1)
+    return (x - mean_t) / std_t
+
+
+def load_text_lines(path: str) -> List[str]:
+    with open(path, "r", encoding="utf-8") as f:
+        return [line.strip() for line in f.readlines() if line.strip()]
+
+
+def load_bbox_txt(path: str) -> np.ndarray:
+    bboxes = []
+    for line in load_text_lines(path):
+        line = line.replace("\t", ",").replace(" ", ",")
+        parts = [p for p in line.split(",") if p != ""]
+        if len(parts) < 4:
+            raise ValueError(f"Invalid bbox line in {path}: {line}")
+        x, y, w, h = map(float, parts[:4])
+        bboxes.append([x, y, w, h])
+    return np.array(bboxes, dtype=np.float32)
+
+
+def load_label_file(path: str, default_len: int, default_value: float = 0.0) -> np.ndarray:
+    if not os.path.isfile(path):
+        return np.full((default_len,), default_value, dtype=np.float32)
+
+    vals = []
+    for line in load_text_lines(path):
+        line = line.replace("\t", " ").strip()
+        parts = [p for p in line.split() if p != ""]
+        if len(parts) == 0:
+            continue
+        vals.append(float(parts[0]))
+
+    arr = np.array(vals, dtype=np.float32)
+    if len(arr) < default_len:
+        pad = np.full((default_len - len(arr),), default_value, dtype=np.float32)
+        arr = np.concatenate([arr, pad], axis=0)
+    elif len(arr) > default_len:
+        arr = arr[:default_len]
+    return arr
+
+
+def list_image_files(seq_dir: str) -> List[str]:
+    files = []
+    for name in sorted(os.listdir(seq_dir)):
+        if name.lower().endswith(IMG_EXTS):
+            files.append(os.path.join(seq_dir, name))
+    return files
+
+
+def xywh_to_xyxy(box: np.ndarray) -> np.ndarray:
+    x, y, w, h = box.astype(np.float32)
+    return np.array([x, y, x + w, y + h], dtype=np.float32)
+
+
+def xyxy_to_cxcywh(box_xyxy: np.ndarray) -> np.ndarray:
+    x1, y1, x2, y2 = box_xyxy.astype(np.float32)
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    w = x2 - x1
+    h = y2 - y1
+    return np.array([cx, cy, w, h], dtype=np.float32)
+
+
+def xyxy_to_cxcywh_norm(box_xyxy: np.ndarray, size: int) -> np.ndarray:
+    cxcywh = xyxy_to_cxcywh(box_xyxy)
+    cxcywh = cxcywh / float(size)
+    return np.clip(cxcywh.astype(np.float32), 0.0, 1.0)
+
+
+def xyxy_to_xyxy_norm(box_xyxy: np.ndarray, size: int) -> np.ndarray:
+    out = box_xyxy.astype(np.float32) / float(size)
+    return np.clip(out, 0.0, 1.0)
+
+
+def clip_box_xyxy(box: np.ndarray, w: int, h: int) -> np.ndarray:
+    x1, y1, x2, y2 = box.astype(np.float32)
+    x1 = np.clip(x1, 0, max(0, w - 1))
+    y1 = np.clip(y1, 0, max(0, h - 1))
+    x2 = np.clip(x2, 0, max(0, w - 1))
+    y2 = np.clip(y2, 0, max(0, h - 1))
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    return np.array([x1, y1, x2, y2], dtype=np.float32)
+
+
+def clip_box_xywh(box: np.ndarray, img_w: int, img_h: int, min_size: float = 2.0) -> np.ndarray:
+    x, y, w, h = box.astype(np.float32)
+
+    w = max(float(w), min_size)
+    h = max(float(h), min_size)
+
+    x1 = np.clip(x, 0.0, max(0.0, img_w - 1.0))
+    y1 = np.clip(y, 0.0, max(0.0, img_h - 1.0))
+    x2 = np.clip(x + w, x1 + min_size, max(x1 + min_size, float(img_w)))
+    y2 = np.clip(y + h, y1 + min_size, max(y1 + min_size, float(img_h)))
+
+    w_new = max(x2 - x1, min_size)
+    h_new = max(y2 - y1, min_size)
+
+    if x1 + w_new > img_w:
+        x1 = max(0.0, img_w - w_new)
+    if y1 + h_new > img_h:
+        y1 = max(0.0, img_h - h_new)
+
+    return np.array([x1, y1, w_new, h_new], dtype=np.float32)
+
+
+def is_valid_bbox_xywh(box: np.ndarray, min_size: float = 1.0) -> bool:
+    if box.shape[0] != 4:
+        return False
+    if not np.isfinite(box).all():
+        return False
+    _, _, w, h = box.astype(np.float32)
+    return bool(w >= min_size and h >= min_size)
+
+
+def compute_center_and_scale(box_xywh: np.ndarray) -> Tuple[float, float, float, float]:
+    x, y, w, h = box_xywh.astype(np.float32)
+    cx = x + 0.5 * w
+    cy = y + 0.5 * h
+    return float(cx), float(cy), float(w), float(h)
+
+
+def compute_motion_difficulty(box1: np.ndarray, box2: np.ndarray) -> float:
+    cx1, cy1, w1, h1 = compute_center_and_scale(box1)
+    cx2, cy2, w2, h2 = compute_center_and_scale(box2)
+
+    size_ref = max(math.sqrt(max(w1 * h1, 1.0)), 1.0)
+    center_shift = math.sqrt((cx2 - cx1) ** 2 + (cy2 - cy1) ** 2) / size_ref
+
+    scale_ratio_w = max(w2 / max(w1, 1.0), w1 / max(w2, 1.0))
+    scale_ratio_h = max(h2 / max(h1, 1.0), h1 / max(h2, 1.0))
+    scale_change = max(scale_ratio_w, scale_ratio_h) - 1.0
+
+    return float(center_shift + 0.5 * scale_change)
+
+
+def _crop_with_padding(
+    image: Image.Image,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+):
+    image = ensure_pil_rgb(image)
+    img_w, img_h = image.size
+
+    left_pad = int(max(0.0, math.ceil(-x1)))
+    top_pad = int(max(0.0, math.ceil(-y1)))
+    right_pad = int(max(0.0, math.ceil(x2 - img_w)))
+    bottom_pad = int(max(0.0, math.ceil(y2 - img_h)))
+
+    if left_pad > 0 or top_pad > 0 or right_pad > 0 or bottom_pad > 0:
+        img_np = image_to_numpy_rgb(image)
+        avg_chans = tuple(np.mean(img_np, axis=(0, 1)).astype(np.uint8).tolist())
+
+        padded = np.zeros(
+            (img_h + top_pad + bottom_pad, img_w + left_pad + right_pad, 3),
+            dtype=np.uint8,
+        )
+        padded[:] = avg_chans
+        padded[top_pad:top_pad + img_h, left_pad:left_pad + img_w] = img_np
+        image_pad = Image.fromarray(padded, mode="RGB")
+    else:
+        image_pad = image
+
+    x1_pad = x1 + left_pad
+    y1_pad = y1 + top_pad
+    x2_pad = x2 + left_pad
+    y2_pad = y2 + top_pad
+
+    crop = image_pad.crop(
+        (
+            int(round(x1_pad)),
+            int(round(y1_pad)),
+            int(round(x2_pad)),
+            int(round(y2_pad)),
+        )
+    )
+    crop = ensure_pil_rgb(crop)
+
+    return crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad
+
+
+def sample_target(
+    image: Image.Image,
+    bbox_xywh: np.ndarray,
+    search_area_factor: float,
+    output_size: int,
+):
+    image = ensure_pil_rgb(image)
+    x, y, w, h = bbox_xywh.astype(np.float32)
+
+    cx = x + 0.5 * w
+    cy = y + 0.5 * h
+
+    crop_size = float(np.sqrt(max(w * h, 1.0)) * search_area_factor)
+    crop_size = max(crop_size, 2.0)
+
+    x1 = cx - crop_size / 2.0
+    y1 = cy - crop_size / 2.0
+    x2 = cx + crop_size / 2.0
+    y2 = cy + crop_size / 2.0
+
+    crop, left_pad, top_pad, right_pad, bottom_pad, x1_pad, y1_pad, x2_pad, y2_pad = _crop_with_padding(
+        image, x1, y1, x2, y2
+    )
+    crop = crop.resize((output_size, output_size), Image.BILINEAR)
+
+    scale_x = output_size / max((x2_pad - x1_pad), 1e-6)
+    scale_y = output_size / max((y2_pad - y1_pad), 1e-6)
+
+    bbox_x1 = (x + left_pad - x1_pad) * scale_x
+    bbox_y1 = (y + top_pad - y1_pad) * scale_y
+    bbox_x2 = (x + w + left_pad - x1_pad) * scale_x
+    bbox_y2 = (y + h + top_pad - y1_pad) * scale_y
+
+    bbox_in_crop = np.array([bbox_x1, bbox_y1, bbox_x2, bbox_y2], dtype=np.float32)
+    bbox_in_crop = clip_box_xyxy(bbox_in_crop, output_size, output_size)
+
+    crop_info = {
+        "crop_x1": float(x1),
+        "crop_y1": float(y1),
+        "crop_x2": float(x2),
+        "crop_y2": float(y2),
+        "crop_size": float(crop_size),
+        "left_pad": float(left_pad),
+        "top_pad": float(top_pad),
+        "right_pad": float(right_pad),
+        "bottom_pad": float(bottom_pad),
+        "orig_w": float(image.size[0]),
+        "orig_h": float(image.size[1]),
+        "output_size": float(output_size),
+        "search_area_factor": float(search_area_factor),
+    }
+    return crop, bbox_in_crop, crop_info
+
+
+class IdentityBBoxPairTransform:
+    def __call__(self, template_img, template_bbox_xyxy, search_img, search_bbox_xyxy):
+        return template_img, template_bbox_xyxy, search_img, search_bbox_xyxy
+
+
+def build_default_bbox_pair_transform(cfg, split: str):
+    return IdentityBBoxPairTransform()
+
+
+@dataclass
+class SequenceInfo:
+    name: str
+    seq_dir: str
+    image_paths: List[str]
+    gt: np.ndarray
+    absence: np.ndarray
+    cover: np.ndarray
+    cut_by_image: np.ndarray
+    valid_indices: List[int]
+
+
+class GOT10KTrackingDataset(Dataset):
+    def __init__(self, cfg, split: str = "train", transform=None, normalize: bool = True) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.split = split
+        self.normalize = normalize
+
+        self.data_root = cfg.data.data_root
+        if split == "train":
+            self.split_dir = os.path.join(self.data_root, cfg.data.train_split)
+            self.length = int(cfg.data.samples_per_epoch)
+        elif split == "val":
+            self.split_dir = os.path.join(self.data_root, cfg.data.val_split)
+            self.length = max(1000, int(cfg.data.samples_per_epoch // 5))
+        else:
+            raise ValueError(f"Unsupported split: {split}")
+
+        self.template_size = int(cfg.model.template_size)
+        self.search_size = int(cfg.model.search_size)
+        self.template_factor = float(cfg.data.template_factor)
+        self.search_factor = float(cfg.data.search_factor)
+
+        self.min_gap = int(cfg.data.min_frame_gap)
+        self.max_gap = int(cfg.data.max_frame_gap)
+        self.num_templates = int(getattr(cfg.data, "num_templates", 1))
+        self.sequence_length = int(getattr(cfg.data, "sequence_length", 5))
+
+        self.mean = tuple(cfg.data.mean)
+        self.std = tuple(cfg.data.std)
+
+        self.transform = transform if transform is not None else build_default_bbox_pair_transform(cfg, split)
+
+        if not os.path.isdir(self.split_dir):
+            raise FileNotFoundError(f"Split directory not found: {self.split_dir}")
+
+        self.sequences = self._build_sequences()
+        self._valid_seq_ids = [i for i, seq in enumerate(self.sequences) if len(seq.valid_indices) >= self.num_templates + self.sequence_length]
+
+        print("[GOT10KTrackingDataset - TGSN ready + raw-frame metadata]")
+        print(f"  split                     : {self.split}")
+        print(f"  split_dir                 : {self.split_dir}")
+        print(f"  sequences                 : {len(self.sequences)}")
+        print(f"  usable sequences          : {len(self._valid_seq_ids)}")
+        print(f"  length                    : {self.length}")
+        print(f"  num_templates             : {self.num_templates}")
+        print(f"  sequence_length           : {self.sequence_length}")
+        print(f"  template_size             : {self.template_size}")
+        print(f"  search_size               : {self.search_size}")
+        print(f"  template_factor           : {self.template_factor}")
+        print(f"  search_factor             : {self.search_factor}")
+        print(f"  use_search_factor_jitter  : True")
+        print(f"  use_random_template_samp. : True")
+
+    def _build_sequences(self) -> List[SequenceInfo]:
+        seq_names = sorted([d for d in os.listdir(self.split_dir) if os.path.isdir(os.path.join(self.split_dir, d))])
+        sequences: List[SequenceInfo] = []
+
+        for seq_name in seq_names:
+            seq_dir = os.path.join(self.split_dir, seq_name)
+            image_paths = list_image_files(seq_dir)
+            gt_path = os.path.join(seq_dir, "groundtruth.txt")
+            if len(image_paths) == 0 or not os.path.isfile(gt_path):
+                continue
+
+            gt = load_bbox_txt(gt_path)
+            n = min(len(image_paths), len(gt))
+            if n < 2:
+                continue
+
+            image_paths = image_paths[:n]
+            gt = gt[:n]
+
+            absence = load_label_file(os.path.join(seq_dir, "absence.label"), n, 0.0)
+            cover = load_label_file(os.path.join(seq_dir, "cover.label"), n, 1.0)
+            cut_by_image = load_label_file(os.path.join(seq_dir, "cut_by_image.label"), n, 0.0)
+
+            valid_indices = []
+            for i in range(n):
+                if is_valid_bbox_xywh(gt[i]):
+                    valid_indices.append(i)
+
+            sequences.append(
+                SequenceInfo(
+                    name=seq_name,
+                    seq_dir=seq_dir,
+                    image_paths=image_paths,
+                    gt=gt,
+                    absence=absence,
+                    cover=cover,
+                    cut_by_image=cut_by_image,
+                    valid_indices=valid_indices,
+                )
+            )
+        return sequences
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _sample_sequence(self) -> SequenceInfo:
+        seq_id = random.choice(self._valid_seq_ids)
+        return self.sequences[seq_id]
+
+    def _to_tensor_and_normalize(self, img: Image.Image) -> torch.Tensor:
+        x = pil_to_tensor(img)
+        if self.normalize:
+            x = normalize_tensor(x, self.mean, self.std)
+        return x
+
+    def __getitem__(self, index: int) -> Dict[str, Any]:
+        seq = self._sample_sequence()
+        valid = seq.valid_indices
+
+        start = random.randint(self.num_templates, len(valid) - self.sequence_length)
+        template_indices = valid[start - self.num_templates:start]
+        search_indices = valid[start:start + self.sequence_length]
+
+        template_imgs = [ensure_pil_rgb(Image.open(seq.image_paths[i]).convert("RGB")) for i in template_indices]
+        template_boxes_xywh = [clip_box_xywh(seq.gt[i].copy(), template_imgs[k].size[0], template_imgs[k].size[1]) for k, i in enumerate(template_indices)]
+
+        template_crops = []
+        template_bbox_list = []
+        template_image_sizes = []
+
+        for img, box_xywh in zip(template_imgs, template_boxes_xywh):
+            crop, box_xyxy, _ = sample_target(img, box_xywh, self.template_factor, self.template_size)
+            template_crops.append(self._to_tensor_and_normalize(crop))
+            template_bbox_list.append(xyxy_to_cxcywh_norm(box_xyxy, self.template_size))
+            template_image_sizes.append(np.array([img.size[0], img.size[1]], dtype=np.float32))
+
+        template = torch.stack(template_crops, dim=0)
+        template_bbox_seq = torch.tensor(np.stack(template_bbox_list, axis=0), dtype=torch.float32)
+        template_bbox = template_bbox_seq[-1]
+
+        first_search_img = ensure_pil_rgb(Image.open(seq.image_paths[search_indices[0]]).convert("RGB"))
+        first_search_box_xywh = clip_box_xywh(seq.gt[search_indices[0]].copy(), first_search_img.size[0], first_search_img.size[1])
+        search_crop, search_box_xyxy, _ = sample_target(first_search_img, first_search_box_xywh, self.search_factor, self.search_size)
+        search = self._to_tensor_and_normalize(search_crop)
+        search_bbox = torch.tensor(xyxy_to_cxcywh_norm(search_box_xyxy, self.search_size), dtype=torch.float32)
+
+        search_seq_list = []
+        search_bbox_seq_list = []
+        search_template_seq_list = []
+        search_template_bbox_seq_list = []
+        search_gt_bbox_xywh_img_seq = []
+        search_image_size_seq = []
+
+        for idx in search_indices:
+            img = ensure_pil_rgb(Image.open(seq.image_paths[idx]).convert("RGB"))
+            gt_box_xywh = clip_box_xywh(seq.gt[idx].copy(), img.size[0], img.size[1])
+
+            crop_s, box_s_xyxy, _ = sample_target(img, gt_box_xywh, self.search_factor, self.search_size)
+            crop_t, box_t_xyxy, _ = sample_target(img, gt_box_xywh, self.template_factor, self.template_size)
+
+            search_seq_list.append(self._to_tensor_and_normalize(crop_s))
+            search_bbox_seq_list.append(xyxy_to_cxcywh_norm(box_s_xyxy, self.search_size))
+            search_template_seq_list.append(self._to_tensor_and_normalize(crop_t))
+            search_template_bbox_seq_list.append(xyxy_to_cxcywh_norm(box_t_xyxy, self.template_size))
+            search_gt_bbox_xywh_img_seq.append(gt_box_xywh)
+            search_image_size_seq.append(np.array([img.size[0], img.size[1]], dtype=np.float32))
+
+        return {
+            "template": template,
+            "search": search,
+            "template_bbox": template_bbox,
+            "search_bbox": search_bbox,
+            "search_seq": torch.stack(search_seq_list, dim=0),
+            "search_bbox_seq": torch.tensor(np.stack(search_bbox_seq_list, axis=0), dtype=torch.float32),
+            "search_template_seq": torch.stack(search_template_seq_list, dim=0),
+            "search_template_bbox_seq": torch.tensor(np.stack(search_template_bbox_seq_list, axis=0), dtype=torch.float32),
+            "target_score": torch.tensor([1.0], dtype=torch.float32),
+            "valid_seq": torch.ones((self.sequence_length, 1), dtype=torch.float32),
+            "template_gt_bbox_xywh_img_seq": torch.tensor(np.stack(template_boxes_xywh, axis=0), dtype=torch.float32),
+            "search_gt_bbox_xywh_img_seq": torch.tensor(np.stack(search_gt_bbox_xywh_img_seq, axis=0), dtype=torch.float32),
+            "template_image_size_seq": torch.tensor(np.stack(template_image_sizes, axis=0), dtype=torch.float32),
+            "search_image_size_seq": torch.tensor(np.stack(search_image_size_seq, axis=0), dtype=torch.float32),
+            "template_image_paths_str": "\n".join([seq.image_paths[i] for i in template_indices]),
+            "search_image_paths_str": "\n".join([seq.image_paths[i] for i in search_indices]),
+        }
+
+
+def build_tracking_dataset(cfg, split: str = "train", transform=None, normalize: bool = True):
+    return GOT10KTrackingDataset(cfg=cfg, split=split, transform=transform, normalize=normalize)
+
+
+if __name__ == "__main__":
+    from torch.utils.data import DataLoader
+    from configs.default import get_config
+
+    cfg = get_config()
+
+    print("\n=== tracking_dataset.py sanity check ===")
+
+    dataset = GOT10KTrackingDataset(
+        cfg,
+        split="train",
+        transform=build_default_bbox_pair_transform(cfg, "train"),
+        normalize=True,
+    )
+
+    loader = DataLoader(dataset, batch_size=2, shuffle=False, num_workers=0)
+    batch = next(iter(loader))
+
+    print("\nBatch")
+    print("  template shape                     :", tuple(batch["template"].shape))
+    print("  search shape                       :", tuple(batch["search"].shape))
+    print("  template_bbox shape                :", tuple(batch["template_bbox"].shape))
+    print("  search_bbox shape                  :", tuple(batch["search_bbox"].shape))
+    print("  search_seq shape                   :", tuple(batch["search_seq"].shape))
+    print("  search_bbox_seq shape              :", tuple(batch["search_bbox_seq"].shape))
+    print("  search_template_seq shape          :", tuple(batch["search_template_seq"].shape))
+    print("  search_template_bbox_seq shape     :", tuple(batch["search_template_bbox_seq"].shape))
+    print("  target_score shape                 :", tuple(batch["target_score"].shape))
+    print("  valid_seq shape                    :", tuple(batch["valid_seq"].shape))
+    print("  template_gt_bbox_xywh_img_seq      :", tuple(batch["template_gt_bbox_xywh_img_seq"].shape))
+    print("  search_gt_bbox_xywh_img_seq        :", tuple(batch["search_gt_bbox_xywh_img_seq"].shape))
+    print("  template_image_size_seq            :", tuple(batch["template_image_size_seq"].shape))
+    print("  search_image_size_seq              :", tuple(batch["search_image_size_seq"].shape))
+    print("PASS: tracking_dataset raw-frame metadata structure looks correct")

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-ROOT = os.path.dirname(os.path.dirname(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
@@ -109,8 +109,11 @@ def draw_frame_result(
         draw.rectangle([float(v) for v in gt_xyxy.tolist()], outline=(0, 255, 0), width=3)
 
     text = (
-        f"Frame {frame_id:04d} | ScoreRaw={score_raw:.3f} | "
-        f"FinalConf={final_conf:.3f} | alpha={update_alpha:.3f} | {reason}"
+        f"Frame {frame_id:04d} | "
+        f"ScoreRaw={score_raw:.3f} | "
+        f"FinalConf={final_conf:.3f} | "
+        f"alpha={update_alpha:.3f} | "
+        f"{reason}"
     )
     draw.text((5, 5), text, fill=(255, 255, 0))
     image.save(save_path)
@@ -130,16 +133,27 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = get_config()
+
+    # --------------------------------------------------
+    # Force current validated structure
+    # --------------------------------------------------
+    cfg.model.use_tgsn = True
+    cfg.model.use_sa_assm = False
+    cfg.model.use_air = False
+    cfg.model.use_tgsn_anchor = True
+
     device = get_device()
 
     model = build_smtrack_sair_from_config(cfg).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
+
     if isinstance(ckpt, dict) and "model" in ckpt:
         model.load_state_dict(ckpt["model"], strict=False)
         loaded_epoch = ckpt.get("epoch", None)
     else:
         model.load_state_dict(ckpt, strict=False)
         loaded_epoch = None
+
     model.eval()
 
     image_paths = list_image_files(args.sequence_dir)
@@ -168,7 +182,7 @@ def main():
     params = get_tracking_policy_params(cfg)
 
     # --------------------------------------------------
-    # First frame: GT crop template (same crop helper as dataset)
+    # First frame: GT crop template initialization
     # --------------------------------------------------
     first_img = open_image_rgb(image_paths[0])
     first_w, first_h = first_img.size
@@ -216,6 +230,8 @@ def main():
             "template_crop_info": init_template_crop_info,
             "template_tensor_shape": list(template_t.shape),
             "template_memory_len": len(template_memory),
+            "checkpoint": args.checkpoint,
+            "loaded_epoch": loaded_epoch,
         }
         with open(os.path.join(debug_dir, "00000001.json"), "w", encoding="utf-8") as f:
             json.dump(init_debug, f, indent=2)
@@ -229,7 +245,10 @@ def main():
         if len(template_memory) == 1:
             template_input_t = template_memory[0]
         else:
-            template_input_t = torch.stack([x.squeeze(0) for x in template_memory], dim=0).unsqueeze(0)
+            # [num_templates, 3, H, W] -> [1, num_templates, 3, H, W]
+            template_input_t = torch.stack(
+                [x.squeeze(0) for x in template_memory], dim=0
+            ).unsqueeze(0)
 
         step_result = tracking_step(
             model=model,
@@ -245,6 +264,7 @@ def main():
         )
 
         current_box_xywh = step_result.final_box_xywh.copy()
+
         if not step_result.hard_reject and not step_result.suspicious:
             last_good_box_xywh = current_box_xywh.copy()
 
@@ -257,6 +277,9 @@ def main():
         frame_final_confs.append(float(step_result.final_confidence))
         reasons.append(step_result.reason)
 
+        # --------------------------------------------------
+        # Template memory update
+        # --------------------------------------------------
         if (
             step_result.pred_score >= params.template_update_score_threshold
             and reject_streak == 0
@@ -269,7 +292,9 @@ def main():
                 search_area_factor=cfg.data.template_factor,
                 output_size=cfg.model.template_size,
             )
-            new_template_t = preprocess_crop_to_model_tensor(new_template_crop, mean, std, device=device)
+            new_template_t = preprocess_crop_to_model_tensor(
+                new_template_crop, mean, std, device=device
+            )
             template_memory.append(new_template_t)
             if len(template_memory) > max_templates:
                 template_memory = template_memory[-max_templates:]
@@ -281,7 +306,11 @@ def main():
                     "new_template_crop_info": new_crop_info,
                     "template_memory_len_after_update": len(template_memory),
                 }
-                with open(os.path.join(debug_dir, f"{idx+1:08d}_template_update.json"), "w", encoding="utf-8") as f:
+                with open(
+                    os.path.join(debug_dir, f"{idx+1:08d}_template_update.json"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
                     json.dump(update_debug, f, indent=2)
 
         draw_frame_result(
@@ -299,6 +328,14 @@ def main():
         if args.save_debug_json:
             save_step_debug_json(step_result, os.path.join(debug_dir, f"{idx+1:08d}.json"))
 
+        if (idx + 1) % 10 == 0 or (idx + 1) == len(image_paths):
+            print(
+                f"  Frame {idx+1:04d}/{len(image_paths):04d} | "
+                f"Score: {float(step_result.pred_score):.4f} | "
+                f"FinalConf: {float(step_result.final_confidence):.4f} | "
+                f"Reason: {step_result.reason}"
+            )
+
     result_txt = os.path.join(save_root, "pred_bboxes.txt")
     np.savetxt(result_txt, np.stack(pred_boxes_all), fmt="%.4f", delimiter=",")
 
@@ -309,6 +346,13 @@ def main():
         "num_frames": len(pred_boxes_all),
         "result_txt": result_txt,
         "frame_dir": frame_dir,
+        "use_tgsn": cfg.model.use_tgsn,
+        "use_sa_assm": cfg.model.use_sa_assm,
+        "use_air": cfg.model.use_air,
+        "use_tgsn_anchor": getattr(cfg.model, "use_tgsn_anchor", False),
+        "tgsn_anchor_gain": getattr(cfg.model, "tgsn_anchor_gain", None),
+        "backbone_mix_gain": getattr(cfg.model, "backbone_mix_gain", None),
+        "input_residual_gain": getattr(cfg.model, "input_residual_gain", None),
     }
 
     if args.save_video:
@@ -325,3 +369,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# python e:/SMTrack_v2/tools/infer.py --checkpoint E:/SMTrack_v2/checkpoints/smtrack_sair_tgsn_warmup/checkpoints/latest.pth --sequence_dir E:/SMTrack_v2/data/GOT10K/train/GOT-10k_Train_000002 --output_dir E:/SMTrack_v2/results/inference --save_video --save_debug_json
+# python e:/SMTrack_v2/tools/infer.py --checkpoint E:/SMTrack_v2/checkpoints/smtrack_sair_tgsn_warmup/checkpoints/epoch_087_valIoU_0.7429_valLoss_1.6287.pth --sequence_dir E:/SMTrack_v2/data/GOT10K/train/GOT-10k_Train_000002 --output_dir E:/SMTrack_v2/results/inference --save_video --save_debug_json

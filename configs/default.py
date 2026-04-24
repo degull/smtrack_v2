@@ -48,7 +48,7 @@ class ModelConfig:
     tgsn_attn_sharpen: float = 0.4
     tgsn_use_gate: bool = True
 
-    # new tracking-aware settings
+    # tracking-aware settings
     tgsn_box_format: str = "cxcywh"
     use_gt_template_prototype: bool = True
 
@@ -66,6 +66,18 @@ class ModelConfig:
     tgsn_bg_proto_weight: float = 0.35
     tgsn_sim_blend: float = 0.2
     tgsn_bg_blend: float = 0.7
+
+    # --------------------------------------------------
+    # TGSN anchor + weak backbone
+    # --------------------------------------------------
+    use_tgsn_anchor: bool = True
+    tgsn_anchor_gain: float = 0.70
+    backbone_mix_gain: float = 0.30
+    input_residual_gain: float = 0.10
+    use_gate_guided_anchor: bool = True
+    anchor_gate_strength: float = 0.50
+    use_anchor_norm_balancing: bool = True
+    anchor_eps: float = 1e-6
 
     # --------------------------------------------------
     # SA-ASSM
@@ -196,8 +208,8 @@ class LossConfig:
     giou_weight: float = 2.0
 
     # TGSN supervision
-    tgsn_gate_weight: float = 0.5
-    tgsn_pos_weight: Optional[float] = None
+    tgsn_gate_weight: float = 1.0
+    tgsn_pos_weight: Optional[float] = 3.0
     cls_use_quality_target: bool = True
 
 
@@ -211,6 +223,9 @@ class TrainConfig:
     lr: float = 1e-4
     weight_decay: float = 1e-4
     epochs: int = 100
+
+    # TGSN warmup
+    tgsn_warmup_epochs: int = 3
 
     scheduler: str = "cosine"
     min_lr: float = 1e-6
@@ -371,7 +386,7 @@ class DataConfig:
     std: Tuple[float, float, float] = (0.229, 0.224, 0.225)
 
     num_templates: int = 4
-    sequence_length: int = 7
+    sequence_length: int = 5
     return_sequence: bool = True
     train_sequence_length: int = 5
     val_sequence_length: int = 5

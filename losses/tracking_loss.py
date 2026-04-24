@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Dict, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -14,196 +15,246 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from utils.bbox_ops import (
-    box_cxcywh_to_xyxy,
-    matched_box_iou,
-    matched_generalized_box_iou,
-)
-
+from utils.bbox_ops import box_cxcywh_to_xyxy
 
 # =========================================================
-# Basic utilities
+# Safe numeric helpers
 # =========================================================
 
-def _safe_mean(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    if x.numel() == 0:
-        return x.new_zeros(())
-    return x.mean()
+def _safe_nan_to_num(
+    x: torch.Tensor,
+    nan: float = 0.0,
+    posinf: float = 1.0,
+    neginf: float = 0.0,
+) -> torch.Tensor:
+    return torch.nan_to_num(x, nan=nan, posinf=posinf, neginf=neginf)
 
 
-def _reduce_loss_per_sample(
-    loss_vec: torch.Tensor,
-    valid_mask: Optional[torch.Tensor] = None,
+def _sanitize_cxcywh_unit(
+    boxes: torch.Tensor,
+    min_size: float = 0.05,
+    max_size: float = 1.0,
 ) -> torch.Tensor:
     """
-    loss_vec   : [B]
-    valid_mask : [B] or [B,1] or None
+    Expect normalized cxcywh in [0, 1].
     """
-    if valid_mask is None:
-        return loss_vec.mean()
+    boxes = _safe_nan_to_num(boxes.float(), nan=0.5, posinf=1.0, neginf=0.0)
 
-    if valid_mask.dim() == 2 and valid_mask.size(-1) == 1:
-        valid_mask = valid_mask.squeeze(-1)
-    valid_mask = valid_mask.float()
-
-    denom = valid_mask.sum().clamp_min(1.0)
-    return (loss_vec * valid_mask).sum() / denom
+    cxcy = boxes[:, 0:2].clamp(0.0, 1.0)
+    wh = boxes[:, 2:4].clamp(min=min_size, max=max_size)
+    return torch.cat([cxcy, wh], dim=-1)
 
 
-def _prepare_target_scores(
-    target_scores: torch.Tensor,
-    pred_scores: torch.Tensor,
+def _sanitize_scores(
+    scores: torch.Tensor,
+    clamp_abs: float = 20.0,
 ) -> torch.Tensor:
-    """
-    Ensure target_scores shape matches pred_scores.
-    pred_scores   : [B,1]
-    target_scores : [B], [B,1]
-    """
-    if target_scores.dim() == 1:
-        target_scores = target_scores.unsqueeze(-1)
-    if target_scores.shape != pred_scores.shape:
-        raise ValueError(
-            f"target_scores shape must match pred_scores. "
-            f"Got target_scores={list(target_scores.shape)}, pred_scores={list(pred_scores.shape)}"
-        )
-    return target_scores.float()
+    scores = _safe_nan_to_num(scores.float(), nan=0.0, posinf=clamp_abs, neginf=-clamp_abs)
+    return scores.clamp(-clamp_abs, clamp_abs)
 
 
-def _prepare_valid_mask_from_target_boxes(target_boxes: torch.Tensor) -> torch.Tensor:
-    """
-    If target boxes are finite and size > 0, consider valid.
-    target_boxes: [B,4] in normalized cxcywh
-    returns: [B]
-    """
-    finite = torch.isfinite(target_boxes).all(dim=-1)
-    size_ok = (target_boxes[:, 2] > 0) & (target_boxes[:, 3] > 0)
-    return (finite & size_ok).float()
+def _sanitize_targets(
+    scores: torch.Tensor,
+) -> torch.Tensor:
+    scores = _safe_nan_to_num(scores.float(), nan=0.0, posinf=1.0, neginf=0.0)
+    return scores.clamp(0.0, 1.0)
+
+
+def _safe_box_cxcywh_to_xyxy(boxes: torch.Tensor) -> torch.Tensor:
+    boxes = _sanitize_cxcywh_unit(boxes)
+    xyxy = box_cxcywh_to_xyxy(boxes)
+    return _safe_nan_to_num(xyxy.float(), nan=0.0, posinf=1.0, neginf=0.0)
 
 
 # =========================================================
-# TGSN supervision helpers
+# IoU / GIoU
 # =========================================================
 
-def compute_tgsn_gate_loss(
-    tgsn_aux: Optional[Dict],
-    search_token_mask: Optional[torch.Tensor] = None,
-    pos_weight: Optional[float] = None,
-) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+def _box_area_xyxy(boxes: torch.Tensor) -> torch.Tensor:
+    wh = (boxes[:, 2:4] - boxes[:, 0:2]).clamp(min=0.0)
+    return wh[:, 0] * wh[:, 1]
+
+
+def _matched_iou_xyxy(pred_xyxy: torch.Tensor, target_xyxy: torch.Tensor) -> torch.Tensor:
     """
-    Supervise TGSN gate logits with GT-derived search token mask.
-
-    tgsn_aux expected keys:
-      - gate_logits: [B,N,1]
-      - search_token_mask: [B,N] (optional if search_token_mask arg not passed)
-
-    returns:
-      loss_tgsn_gate, debug_dict
+    Pairwise matched IoU between pred[i] and target[i].
     """
-    debug = {}
+    pred_xyxy = _safe_nan_to_num(pred_xyxy.float(), nan=0.0, posinf=1.0, neginf=0.0)
+    target_xyxy = _safe_nan_to_num(target_xyxy.float(), nan=0.0, posinf=1.0, neginf=0.0)
 
-    if tgsn_aux is None:
-        loss = torch.tensor(0.0)
-        debug["loss_tgsn_gate"] = loss
-        return loss, debug
+    x1 = torch.max(pred_xyxy[:, 0], target_xyxy[:, 0])
+    y1 = torch.max(pred_xyxy[:, 1], target_xyxy[:, 1])
+    x2 = torch.min(pred_xyxy[:, 2], target_xyxy[:, 2])
+    y2 = torch.min(pred_xyxy[:, 3], target_xyxy[:, 3])
 
-    gate_logits = tgsn_aux.get("gate_logits", None)
-    if gate_logits is None:
-        loss = torch.tensor(0.0, device=next(iter([v for v in tgsn_aux.values() if torch.is_tensor(v)]), torch.tensor(0.0)).device)
-        debug["loss_tgsn_gate"] = loss
-        return loss, debug
+    inter_w = (x2 - x1).clamp(min=0.0)
+    inter_h = (y2 - y1).clamp(min=0.0)
+    inter = inter_w * inter_h
 
-    if search_token_mask is None:
-        search_token_mask = tgsn_aux.get("search_token_mask", None)
+    area_p = _box_area_xyxy(pred_xyxy)
+    area_t = _box_area_xyxy(target_xyxy)
 
-    if search_token_mask is None:
-        loss = gate_logits.new_zeros(())
-        debug["loss_tgsn_gate"] = loss
-        return loss, debug
+    union = (area_p + area_t - inter).clamp(min=1e-6)
+    iou = inter / union
+    return _safe_nan_to_num(iou, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 1.0)
 
-    if gate_logits.dim() == 3 and gate_logits.size(-1) == 1:
-        gate_logits_2d = gate_logits.squeeze(-1)   # [B,N]
-    else:
-        raise ValueError(f"gate_logits must be [B,N,1], got {list(gate_logits.shape)}")
 
-    if search_token_mask.dim() != 2:
-        raise ValueError(f"search_token_mask must be [B,N], got {list(search_token_mask.shape)}")
+def _matched_giou_xyxy(pred_xyxy: torch.Tensor, target_xyxy: torch.Tensor) -> torch.Tensor:
+    pred_xyxy = _safe_nan_to_num(pred_xyxy.float(), nan=0.0, posinf=1.0, neginf=0.0)
+    target_xyxy = _safe_nan_to_num(target_xyxy.float(), nan=0.0, posinf=1.0, neginf=0.0)
 
-    if gate_logits_2d.shape != search_token_mask.shape:
-        raise ValueError(
-            f"TGSN gate/mask shape mismatch: gate_logits={list(gate_logits_2d.shape)}, "
-            f"search_token_mask={list(search_token_mask.shape)}"
-        )
+    x1 = torch.max(pred_xyxy[:, 0], target_xyxy[:, 0])
+    y1 = torch.max(pred_xyxy[:, 1], target_xyxy[:, 1])
+    x2 = torch.min(pred_xyxy[:, 2], target_xyxy[:, 2])
+    y2 = torch.min(pred_xyxy[:, 3], target_xyxy[:, 3])
 
-    target = search_token_mask.float()
+    inter_w = (x2 - x1).clamp(min=0.0)
+    inter_h = (y2 - y1).clamp(min=0.0)
+    inter = inter_w * inter_h
 
-    bce_kwargs = {}
-    if pos_weight is not None:
-        bce_kwargs["pos_weight"] = gate_logits_2d.new_tensor(float(pos_weight))
+    area_p = _box_area_xyxy(pred_xyxy)
+    area_t = _box_area_xyxy(target_xyxy)
+    union = (area_p + area_t - inter).clamp(min=1e-6)
+    iou = inter / union
 
-    loss_tgsn_gate = F.binary_cross_entropy_with_logits(
-        gate_logits_2d,
-        target,
-        **bce_kwargs,
-    )
+    cx1 = torch.min(pred_xyxy[:, 0], target_xyxy[:, 0])
+    cy1 = torch.min(pred_xyxy[:, 1], target_xyxy[:, 1])
+    cx2 = torch.max(pred_xyxy[:, 2], target_xyxy[:, 2])
+    cy2 = torch.max(pred_xyxy[:, 3], target_xyxy[:, 3])
 
-    with torch.no_grad():
-        gate = torch.sigmoid(gate_logits_2d)
-        target_mean = ((gate * target).sum(dim=1) / target.sum(dim=1).clamp_min(1.0)).mean()
-        bg = 1.0 - target
-        bg_mean = ((gate * bg).sum(dim=1) / bg.sum(dim=1).clamp_min(1.0)).mean()
-        separation = target_mean - bg_mean
-        mask_ratio = target.mean()
+    c_w = (cx2 - cx1).clamp(min=1e-6)
+    c_h = (cy2 - cy1).clamp(min=1e-6)
+    area_c = c_w * c_h
 
-    debug["loss_tgsn_gate"] = loss_tgsn_gate.detach()
-    debug["gate_target_mean"] = target_mean.detach()
-    debug["gate_bg_mean"] = bg_mean.detach()
-    debug["gate_separation"] = separation.detach()
-    debug["search_mask_ratio"] = mask_ratio.detach()
-    return loss_tgsn_gate, debug
+    giou = iou - (area_c - union) / area_c.clamp(min=1e-6)
+    return _safe_nan_to_num(giou, nan=0.0, posinf=0.0, neginf=0.0).clamp(-1.0, 1.0)
 
 
 # =========================================================
-# Main tracking loss
+# Config / main loss
 # =========================================================
+
+@dataclass
+class TrackingLossConfig:
+    cls_weight: float = 1.0
+    l1_weight: float = 5.0
+    giou_weight: float = 2.0
+
+    tgsn_gate_weight: float = 0.0
+    tgsn_pos_weight: float = 1.0
+
+    # added: explicit separation supervision
+    tgsn_gate_boost: float = 5.0
+    tgsn_sep_weight: float = 2.0
+
+    min_box_size: float = 0.05
+    label_smoothing: float = 0.0
+
 
 class TrackingLoss(nn.Module):
-    """
-    Standard tracking loss with optional TGSN gate supervision.
-
-    Inputs
-    ------
-    pred_boxes      : [B,4] normalized cxcywh
-    pred_scores     : [B,1] raw logits
-    target_boxes    : [B,4] normalized cxcywh
-    target_scores   : [B,1] or [B]
-    tgsn_aux        : optional dict from model["tgsn_aux"]
-    search_token_mask: optional [B,N], overrides tgsn_aux["search_token_mask"]
-
-    Loss
-    ----
-    total =
-        cls_weight  * BCE(pred_scores, target_scores)
-      + l1_weight   * L1(pred_boxes, target_boxes)
-      + giou_weight * (1 - GIoU)
-      + tgsn_gate_weight * BCE(gate_logits, search_token_mask)  (optional)
-    """
-
-    def __init__(
-        self,
-        cls_weight: float = 1.0,
-        l1_weight: float = 5.0,
-        giou_weight: float = 2.0,
-        tgsn_gate_weight: float = 0.0,
-        cls_use_quality_target: bool = True,
-        tgsn_pos_weight: Optional[float] = None,
-    ) -> None:
+    def __init__(self, cfg: TrackingLossConfig):
         super().__init__()
-        self.cls_weight = float(cls_weight)
-        self.l1_weight = float(l1_weight)
-        self.giou_weight = float(giou_weight)
-        self.tgsn_gate_weight = float(tgsn_gate_weight)
-        self.cls_use_quality_target = bool(cls_use_quality_target)
-        self.tgsn_pos_weight = tgsn_pos_weight
+        self.cfg = cfg
+
+    def _safe_mean(self, values: torch.Tensor, valid_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        values = _safe_nan_to_num(values.float(), nan=0.0, posinf=10.0, neginf=10.0)
+
+        if valid_mask is None:
+            return values.mean() if values.numel() > 0 else values.new_zeros(())
+
+        valid_mask = valid_mask.float().view(-1)
+        denom = valid_mask.sum().clamp_min(1.0)
+        return (values.view(-1) * valid_mask).sum() / denom
+
+    def _gate_loss(
+        self,
+        tgsn_aux: Optional[Dict[str, Any]],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
+        zero = torch.zeros((), device=self.device)
+
+        out = {
+            "loss_tgsn_gate": zero,
+            "loss_tgsn_sep": zero,
+            "gate_target_mean": zero,
+            "gate_bg_mean": zero,
+            "gate_separation": zero,
+        }
+
+        if tgsn_aux is None:
+            return zero, zero, out
+
+        gate_logits = tgsn_aux.get("gate_logits", None)
+        gate = tgsn_aux.get("gate", None)
+        search_token_mask = tgsn_aux.get("search_token_mask", None)
+
+        if gate_logits is None or gate is None or search_token_mask is None:
+            return zero, zero, out
+
+        gate_logits = _safe_nan_to_num(gate_logits.float(), nan=0.0, posinf=20.0, neginf=-20.0)
+        gate = _safe_nan_to_num(gate.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+        target_mask = _safe_nan_to_num(search_token_mask.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+
+        if target_mask.ndim == 2:
+            target_mask = target_mask.unsqueeze(-1)
+
+        bg_mask = 1.0 - target_mask
+
+        num_pos = target_mask.sum()
+        num_neg = bg_mask.sum()
+
+        gate_target_mean = (
+            (gate * target_mask).sum() / num_pos.clamp_min(1.0)
+            if num_pos.item() > 0
+            else zero
+        )
+        gate_bg_mean = (
+            (gate * bg_mask).sum() / num_neg.clamp_min(1.0)
+            if num_neg.item() > 0
+            else zero
+        )
+        gate_sep = gate_target_mean - gate_bg_mean
+
+        out["gate_target_mean"] = gate_target_mean.detach()
+        out["gate_bg_mean"] = gate_bg_mean.detach()
+        out["gate_separation"] = gate_sep.detach()
+
+        if self.cfg.tgsn_gate_weight <= 0.0:
+            return zero, zero, out
+
+        pos_weight = torch.tensor(
+            [float(self.cfg.tgsn_pos_weight)],
+            dtype=gate_logits.dtype,
+            device=gate_logits.device,
+        )
+
+        if self.cfg.label_smoothing > 0.0:
+            eps = float(self.cfg.label_smoothing)
+            target_mask = target_mask * (1.0 - eps) + 0.5 * eps
+
+        # BCE gate supervision
+        loss_gate = F.binary_cross_entropy_with_logits(
+            gate_logits,
+            target_mask,
+            pos_weight=pos_weight,
+            reduction="mean",
+        )
+        loss_gate = _safe_nan_to_num(loss_gate, nan=0.0, posinf=10.0, neginf=10.0)
+
+        # stronger gate supervision
+        loss_gate = loss_gate * float(self.cfg.tgsn_gate_boost)
+
+        # separation supervision:
+        # minimize negative separation = maximize (target - bg)
+        loss_sep = -gate_sep.mean()
+        loss_sep = _safe_nan_to_num(loss_sep, nan=0.0, posinf=10.0, neginf=10.0)
+
+        out["loss_tgsn_gate"] = loss_gate.detach()
+        out["loss_tgsn_sep"] = loss_sep.detach()
+        return loss_gate, loss_sep, out
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.parameters(), torch.empty(0)).device if len(list(self.parameters())) > 0 else torch.device("cpu")
 
     def forward(
         self,
@@ -211,120 +262,89 @@ class TrackingLoss(nn.Module):
         pred_scores: torch.Tensor,
         target_boxes: torch.Tensor,
         target_scores: torch.Tensor,
-        tgsn_aux: Optional[Dict] = None,
-        search_token_mask: Optional[torch.Tensor] = None,
+        tgsn_aux: Optional[Dict[str, Any]] = None,
         valid_mask: Optional[torch.Tensor] = None,
         return_aux: bool = False,
     ):
-        if pred_boxes.dim() != 2 or pred_boxes.size(-1) != 4:
-            raise ValueError(f"pred_boxes must be [B,4], got {list(pred_boxes.shape)}")
-        if target_boxes.dim() != 2 or target_boxes.size(-1) != 4:
-            raise ValueError(f"target_boxes must be [B,4], got {list(target_boxes.shape)}")
-        if pred_scores.dim() != 2 or pred_scores.size(-1) != 1:
-            raise ValueError(f"pred_scores must be [B,1], got {list(pred_scores.shape)}")
+        # -------------------------------------------------
+        # Force float32-safe box/scores here
+        # -------------------------------------------------
+        pred_boxes = _sanitize_cxcywh_unit(pred_boxes, min_size=self.cfg.min_box_size)
+        pred_scores = _sanitize_scores(pred_scores)
+        target_boxes = _sanitize_cxcywh_unit(target_boxes, min_size=self.cfg.min_box_size)
+        target_scores = _sanitize_targets(target_scores)
 
-        if pred_boxes.size(0) != target_boxes.size(0) or pred_boxes.size(0) != pred_scores.size(0):
-            raise ValueError(
-                f"Batch mismatch: pred_boxes={list(pred_boxes.shape)}, "
-                f"target_boxes={list(target_boxes.shape)}, pred_scores={list(pred_scores.shape)}"
-            )
+        if pred_scores.ndim == 1:
+            pred_scores = pred_scores.unsqueeze(-1)
+        if target_scores.ndim == 1:
+            target_scores = target_scores.unsqueeze(-1)
 
-        B = pred_boxes.size(0)
+        pred_xyxy = _safe_box_cxcywh_to_xyxy(pred_boxes)
+        target_xyxy = _safe_box_cxcywh_to_xyxy(target_boxes)
 
-        target_scores = _prepare_target_scores(target_scores, pred_scores)
-
-        if valid_mask is None:
-            valid_mask = _prepare_valid_mask_from_target_boxes(target_boxes)  # [B]
-
-        if valid_mask.dim() == 2 and valid_mask.size(-1) == 1:
-            valid_mask = valid_mask.squeeze(-1)
-        valid_mask = valid_mask.float()
-
-        # --------------------------------------------------
-        # Classification loss
-        # --------------------------------------------------
-        if self.cls_use_quality_target:
-            cls_targets = target_scores
-        else:
-            cls_targets = (target_scores > 0.5).float()
-
-        loss_cls_per_sample = F.binary_cross_entropy_with_logits(
+        # -------------------------------------------------
+        # Main losses
+        # -------------------------------------------------
+        loss_cls_raw = F.binary_cross_entropy_with_logits(
             pred_scores,
-            cls_targets,
+            target_scores,
             reduction="none",
-        ).squeeze(-1)  # [B]
-        loss_cls = _reduce_loss_per_sample(loss_cls_per_sample, valid_mask)
+        ).mean(dim=-1)
+        loss_cls = self._safe_mean(loss_cls_raw, valid_mask)
 
-        # --------------------------------------------------
-        # Box L1 loss
-        # --------------------------------------------------
-        loss_l1_per_coord = F.l1_loss(pred_boxes, target_boxes, reduction="none")  # [B,4]
-        loss_l1_per_sample = loss_l1_per_coord.mean(dim=-1)  # [B]
-        loss_l1 = _reduce_loss_per_sample(loss_l1_per_sample, valid_mask)
+        loss_l1_raw = F.l1_loss(pred_boxes, target_boxes, reduction="none").mean(dim=-1)
+        loss_l1 = self._safe_mean(loss_l1_raw, valid_mask)
 
-        # --------------------------------------------------
-        # GIoU loss
-        # --------------------------------------------------
-        pred_xyxy = box_cxcywh_to_xyxy(pred_boxes)
-        target_xyxy = box_cxcywh_to_xyxy(target_boxes)
+        giou = _matched_giou_xyxy(pred_xyxy, target_xyxy)
+        loss_giou_raw = 1.0 - giou
+        loss_giou = self._safe_mean(loss_giou_raw, valid_mask)
 
-        giou = matched_generalized_box_iou(pred_xyxy, target_xyxy)  # [B]
-        loss_giou_per_sample = 1.0 - giou
-        loss_giou = _reduce_loss_per_sample(loss_giou_per_sample, valid_mask)
+        iou = _matched_iou_xyxy(pred_xyxy, target_xyxy)
 
-        # --------------------------------------------------
+        # -------------------------------------------------
         # Optional TGSN gate supervision
-        # --------------------------------------------------
-        loss_tgsn_gate = pred_boxes.new_zeros(())
-        tgsn_debug = {}
+        # -------------------------------------------------
+        loss_gate, loss_sep, gate_dict = self._gate_loss(tgsn_aux)
 
-        if self.tgsn_gate_weight > 0.0:
-            loss_tgsn_gate_raw, tgsn_debug = compute_tgsn_gate_loss(
-                tgsn_aux=tgsn_aux,
-                search_token_mask=search_token_mask,
-                pos_weight=self.tgsn_pos_weight,
-            )
-            if loss_tgsn_gate_raw.device != pred_boxes.device:
-                loss_tgsn_gate_raw = loss_tgsn_gate_raw.to(pred_boxes.device)
-            loss_tgsn_gate = loss_tgsn_gate_raw
-
-        # --------------------------------------------------
-        # Total
-        # --------------------------------------------------
-        total_loss = (
-            self.cls_weight * loss_cls
-            + self.l1_weight * loss_l1
-            + self.giou_weight * loss_giou
-            + self.tgsn_gate_weight * loss_tgsn_gate
+        total = (
+            self.cfg.cls_weight * loss_cls
+            + self.cfg.l1_weight * loss_l1
+            + self.cfg.giou_weight * loss_giou
+            + self.cfg.tgsn_gate_weight * loss_gate
+            + self.cfg.tgsn_sep_weight * loss_sep
         )
+        total = _safe_nan_to_num(total, nan=0.0, posinf=10.0, neginf=10.0)
 
-        if not return_aux:
-            return total_loss
-
-        with torch.no_grad():
-            iou = matched_box_iou(pred_xyxy, target_xyxy)  # [B]
-            score_sigmoid = pred_scores.sigmoid().squeeze(-1)  # [B]
-
-        loss_dict: Dict[str, torch.Tensor] = {
-            "loss_total": total_loss.detach(),
+        aux = {
+            "loss_total": total.detach(),
             "loss_cls": loss_cls.detach(),
             "loss_l1": loss_l1.detach(),
             "loss_giou": loss_giou.detach(),
-            "loss_tgsn_gate": loss_tgsn_gate.detach(),
-            "iou": iou.mean().detach(),
-            "giou": giou.mean().detach(),
-            "score": score_sigmoid.mean().detach(),
-            "target_score": target_scores.mean().detach(),
-            "valid_ratio": valid_mask.mean().detach(),
+            "iou_mean": iou.detach().mean(),
+            "giou_mean": giou.detach().mean(),
+            **gate_dict,
         }
 
-        for k, v in tgsn_debug.items():
-            if torch.is_tensor(v):
-                loss_dict[k] = v.detach()
-            else:
-                loss_dict[k] = v
+        if tgsn_aux is not None:
+            for k in [
+                "sim_target_mean",
+                "sim_bg_mean",
+                "sim_separation",
+                "gate_target_mean",
+                "gate_bg_mean",
+                "gate_separation",
+            ]:
+                if k in tgsn_aux and torch.is_tensor(tgsn_aux[k]):
+                    aux[k] = _safe_nan_to_num(
+                        tgsn_aux[k].float().mean(),
+                        nan=0.0,
+                        posinf=10.0,
+                        neginf=-10.0,
+                    ).detach()
 
-        return total_loss, loss_dict
+        if return_aux:
+            return total, aux
+        return total
 
 
 # =========================================================
@@ -332,29 +352,24 @@ class TrackingLoss(nn.Module):
 # =========================================================
 
 def build_tracking_loss_from_config(cfg) -> TrackingLoss:
-    # Safe config reading
-    cls_weight = float(getattr(cfg.loss, "cls_weight", 1.0))
-    l1_weight = float(getattr(cfg.loss, "l1_weight", 5.0))
-    giou_weight = float(getattr(cfg.loss, "giou_weight", 2.0))
-    tgsn_gate_weight = float(getattr(cfg.loss, "tgsn_gate_weight", 0.0))
-    cls_use_quality_target = bool(getattr(cfg.loss, "cls_use_quality_target", True))
+    loss_cfg = getattr(cfg, "loss", None)
 
-    tgsn_pos_weight = getattr(cfg.loss, "tgsn_pos_weight", None)
-    if tgsn_pos_weight is not None:
-        tgsn_pos_weight = float(tgsn_pos_weight)
-
-    return TrackingLoss(
-        cls_weight=cls_weight,
-        l1_weight=l1_weight,
-        giou_weight=giou_weight,
-        tgsn_gate_weight=tgsn_gate_weight,
-        cls_use_quality_target=cls_use_quality_target,
-        tgsn_pos_weight=tgsn_pos_weight,
+    obj = TrackingLossConfig(
+        cls_weight=float(getattr(loss_cfg, "cls_weight", 1.0)),
+        l1_weight=float(getattr(loss_cfg, "l1_weight", 5.0)),
+        giou_weight=float(getattr(loss_cfg, "giou_weight", 2.0)),
+        tgsn_gate_weight=float(getattr(loss_cfg, "tgsn_gate_weight", 0.0)),
+        tgsn_pos_weight=float(getattr(loss_cfg, "tgsn_pos_weight", 1.0)),
+        tgsn_gate_boost=float(getattr(loss_cfg, "tgsn_gate_boost", 5.0)),
+        tgsn_sep_weight=float(getattr(loss_cfg, "tgsn_sep_weight", 2.0)),
+        min_box_size=float(getattr(loss_cfg, "min_box_size", 0.05)),
+        label_smoothing=float(getattr(loss_cfg, "label_smoothing", 0.0)),
     )
+    return TrackingLoss(obj)
 
 
 # =========================================================
-# Standalone test
+# Standalone quick test
 # =========================================================
 
 if __name__ == "__main__":
@@ -362,9 +377,12 @@ if __name__ == "__main__":
         cls_weight = 1.0
         l1_weight = 5.0
         giou_weight = 2.0
-        tgsn_gate_weight = 0.5
-        cls_use_quality_target = True
-        tgsn_pos_weight = None
+        tgsn_gate_weight = 0.3
+        tgsn_pos_weight = 2.0
+        tgsn_gate_boost = 5.0
+        tgsn_sep_weight = 2.0
+        min_box_size = 0.05
+        label_smoothing = 0.0
 
     class DummyCfg:
         loss = DummyLossCfg()
@@ -372,37 +390,35 @@ if __name__ == "__main__":
     cfg = DummyCfg()
     criterion = build_tracking_loss_from_config(cfg)
 
-    B = 2
-    N = 256
-
+    B = 4
     pred_boxes = torch.tensor(
         [
-            [0.50, 0.50, 0.20, 0.20],
-            [0.45, 0.48, 0.25, 0.18],
+            [0.5, 0.5, 0.2, 0.2],
+            [0.4, 0.6, 0.3, 0.25],
+            [float("nan"), 0.5, 0.0, 0.0],
+            [0.6, 0.4, 0.1, 0.15],
         ],
         dtype=torch.float32,
     )
-    pred_scores = torch.tensor([[0.2], [0.7]], dtype=torch.float32)
-
+    pred_scores = torch.randn(B, 1)
     target_boxes = torch.tensor(
         [
-            [0.52, 0.51, 0.22, 0.21],
-            [0.44, 0.47, 0.24, 0.20],
+            [0.5, 0.5, 0.2, 0.2],
+            [0.42, 0.58, 0.28, 0.24],
+            [0.5, 0.5, 0.2, 0.2],
+            [0.58, 0.42, 0.12, 0.16],
         ],
         dtype=torch.float32,
     )
-    target_scores = torch.tensor([[0.8], [0.9]], dtype=torch.float32)
-
-    gate_logits = torch.randn(B, N, 1)
-    search_token_mask = torch.zeros(B, N)
-    search_token_mask[:, 100:130] = 1.0
+    target_scores = torch.tensor([[1.0], [0.8], [0.5], [1.0]], dtype=torch.float32)
 
     tgsn_aux = {
-        "gate_logits": gate_logits,
-        "search_token_mask": search_token_mask,
+        "gate_logits": torch.randn(B, 256, 1),
+        "gate": torch.sigmoid(torch.randn(B, 256, 1)),
+        "search_token_mask": (torch.rand(B, 256) > 0.85).float(),
     }
 
-    loss, loss_dict = criterion(
+    loss, aux = criterion(
         pred_boxes=pred_boxes,
         pred_scores=pred_scores,
         target_boxes=target_boxes,
@@ -411,13 +427,9 @@ if __name__ == "__main__":
         return_aux=True,
     )
 
-    print("=== TrackingLoss Test ===")
-    print("loss           :", float(loss.item()))
-    for k, v in loss_dict.items():
+    print("loss:", float(loss.item()))
+    for k, v in aux.items():
         if torch.is_tensor(v):
-            if v.numel() == 1:
-                print(f"{k:16s}: {float(v.item()):.6f}")
-            else:
-                print(f"{k:16s}: tensor shape {tuple(v.shape)}")
+            print(k, float(v.mean().item()))
         else:
-            print(f"{k:16s}: {v}")
+            print(k, v)
