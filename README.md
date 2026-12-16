@@ -38,7 +38,7 @@ flowchart LR
 
 <p align="center"><img src="assets/architecture.png" width="100%" alt="Original SMTrack research architecture"></p>
 
-*Figure 1. 발표 자료 2페이지의 전체 연구 아키텍처.*
+*Figure 1. 전체 연구 아키텍처.*
 
 | Module | Description | Implementation |
 |---|---|---|
