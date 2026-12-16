@@ -116,21 +116,8 @@ GOT-10k validation sequence를 순차 추론하며 ground-truth box와의 IoU를
 | SR@0.75 | IoU ≥ 0.75인 프레임 비율 |
 | Confidence | 모델 score 및 정책 적용 후 confidence |
 
-## 4. Failure Analysis & Recovery Design
 
-![Failure analysis](assets/failure_analysis.png)
-
-*Figure 4. 발표 자료 5페이지의 추적 실패 분석.*
-
-객체 위치를 놓치면 제한된 search region 안에서 다시 찾기 어려운 문제를 확인했습니다. 추론 정책에서는 confidence, 위치 이동량, 크기 변화 등을 확인해 box 갱신 강도를 조절하거나 보류합니다.
-
-![Recovery architecture](assets/recovery.png)
-
-*Figure 5. 발표 자료 6페이지의 Recovery Head 설계.*
-
-Recovery Head는 LayerNorm, token mean pooling 및 MLP를 사용해 별도 후보 box와 score를 산출하는 경량 모듈
-
-## 5. Model & Dataset Configuration
+## 4. Model & Dataset Configuration
 
 | Parameter | Default configuration |
 |---|---|
@@ -145,7 +132,7 @@ Recovery Head는 LayerNorm, token mean pooling 및 MLP를 사용해 별도 후�
 
 Source: [configs/default.py](configs/default.py).
 
-## 6. Repository Structure
+## 5. Repository Structure
 
 ```text
 smtrack_v2/
@@ -160,7 +147,7 @@ smtrack_v2/
 └── README.md
 ```
 
-## 7. Getting Started
+## 6. Getting Started
 
 ```bash
 git clone https://github.com/degull/smtrack_v2.git
@@ -183,7 +170,7 @@ python tools/infer.py --checkpoint PATH_TO_CHECKPOINT --sequence_dir PATH_TO_SEQ
 
 추론 스크립트는 영상 프레임 및 `groundtruth.txt`를 이용해 초기 위치를 설정하고 예측 좌표와 시각화 결과를 저장합니다.
 
-## 8. Potential Applications
+## 7. Potential Applications
 
 시공간 특징 모델링과 상태 기반 객체 추적은 로봇 비전, 자율주행 인지 및 이동 객체 모니터링 등 연속 영상 분석 분야로 확장할 수 있습니다. 적용 환경에 맞는 데이터와 실시간성·강건성 검증이 필요합니다.
 
