@@ -52,7 +52,8 @@ flowchart LR
 
 ### 2.1. TGSN — Template-Guided Semantic Neighboring
 
-<p align="center"><img src="assets/tgsn.png" width="100%" alt="Original TGSN architecture"></p>
+<img width="5702" height="3728" alt="그림1" src="https://github.com/user-attachments/assets/a28fef70-d6b6-45f2-88b4-94620b645cd0" />
+
 
 
 템플릿 토큰의 평균으로 대상 prototype을 구성하고, search token과의 유사도를 이용해 semantic gate를 산출합니다. 대상 관련 토큰에 상대적으로 큰 잔차 갱신을 부여하는 방식.
@@ -81,7 +82,9 @@ SA-ASSM(Spatial-Aware ASSM)은 토큰 관계 및 공간·시간 prior 기반 정
 
 ### Selected qualitative examples
 
-<table><tr><td><img src="assets/tracking_01.png" width="100%"></td><td><img src="assets/tracking_02.png" width="100%"></td></tr></table>
+
+<img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/bfd9c3d2-1739-45fd-bd7e-f1227e451afe" />
+<img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/fbe60e40-84cf-4042-8faa-dc2a88535fad" />
 
 *Figure 3.실제 선박 추적 예시.
 
