@@ -1,4 +1,4 @@
-# SMTrack: State-Aware Mamba for Efficient Temporal Modeling in Visual Tracking
+# SMTrack-SAIR: Semantic Alignment and Adaptive Interaction for Robust Visual Tracking
 
 **Mamba 기반 시공간 상태 모델링을 활용한 단일 객체 추적(Single Object Tracking) 연구**
 
